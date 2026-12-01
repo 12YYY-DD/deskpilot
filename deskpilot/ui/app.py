@@ -29,6 +29,7 @@ from deskpilot.config import (
     DeskPilotConfig,
     load_config,
     update_deepseek_models,
+    update_default_agent,
 )
 from deskpilot.main import DeskPilotApp, _query_process_vram_mb
 from deskpilot.telemetry import EventBusLogHandler, RuntimeEvent, RuntimeEventBus
@@ -395,6 +396,7 @@ class DeskPilotDesktopUI:
         self.var_reasoner = tk.StringVar()
         self.var_chat = tk.StringVar()
         self.var_flash = tk.StringVar()
+        self.var_default_agent = tk.StringVar(value="antigravity")
 
         for row_idx, (lbl_txt, var) in enumerate(
             (("深度推理 (Reasoner)", self.var_reasoner), ("常规决策 (Chat)", self.var_chat), ("视觉快反 (Flash)", self.var_flash))
@@ -402,11 +404,21 @@ class DeskPilotDesktopUI:
             ttk.Label(grid_m, text=lbl_txt, style="Muted.TLabel").grid(row=row_idx, column=0, sticky="w", pady=2, padx=(0, 8))
             cb = ttk.Combobox(grid_m, textvariable=var, values=MODEL_PRESETS, width=22)
             cb.grid(row=row_idx, column=1, sticky="ew", pady=2)
+        ttk.Label(grid_m, text="默认智能体", style="Muted.TLabel").grid(row=3, column=0, sticky="w", pady=2, padx=(0, 8))
+        cb_agent = ttk.Combobox(
+            grid_m,
+            textvariable=self.var_default_agent,
+            values=("antigravity", "chatgpt_desktop"),
+            width=22,
+            state="readonly",
+        )
+        cb_agent.grid(row=3, column=1, sticky="ew", pady=2)
         grid_m.columnconfigure(1, weight=1)
 
         save_row = tk.Frame(pnl_model, bg=BG_PANEL)
         save_row.pack(fill=tk.X, pady=(6, 4))
         ttk.Button(save_row, text="保存并切换模型", command=self.action_save_models).pack(side=tk.RIGHT)
+        ttk.Button(save_row, text="切换智能体", style="Secondary.TButton", command=self.action_save_default_agent).pack(side=tk.RIGHT, padx=(0, 6))
         self.lbl_model_stats = ttk.Label(pnl_model, text="调用：0 次 | Tokens：0 (in 0 / out 0)", style="Muted.TLabel")
         self.lbl_model_stats.pack(fill=tk.X, pady=(2, 0))
         self.lbl_last_call = ttk.Label(pnl_model, text="最近调用：暂无", style="Muted.TLabel")
@@ -613,6 +625,7 @@ class DeskPilotDesktopUI:
         self.var_reasoner.set(self.config.deepseek.reasoner_model)
         self.var_chat.set(self.config.deepseek.chat_model)
         self.var_flash.set(self.config.deepseek.flash_model)
+        self.var_default_agent.set(self.config.agent.default_agent)
 
     def _set_status(self, text: str) -> None:
         self.lbl_statusbar.configure(text=text)
@@ -895,6 +908,19 @@ class DeskPilotDesktopUI:
             self._append_feed(time.strftime("%H:%M:%S"), "sys", "[模型切换]", f"已切换为 {r_m} | {c_m} | {f_m}")
         except Exception as exc:
             messagebox.showerror("保存失败", f"无法写入模型配置：{exc}")
+
+    def action_save_default_agent(self) -> None:
+        chosen = self.var_default_agent.get().strip()
+        try:
+            update_default_agent(self.config_path, chosen)
+            if self.config is not None:
+                self.config.agent.default_agent = chosen  # type: ignore[assignment]
+            if self._app is not None:
+                self._app.set_default_agent(chosen)
+            self._set_status(f"默认委派智能体已切换为：{chosen}")
+            self._append_feed(time.strftime("%H:%M:%S"), "sys", "[智能体切换]", f"默认委派智能体已切换为 {chosen}")
+        except Exception as exc:
+            messagebox.showerror("保存失败", f"无法写入智能体配置：{exc}")
 
     # -------------------------------------------------------------------------
     # Window / Tray / Shutdown Lifecycle

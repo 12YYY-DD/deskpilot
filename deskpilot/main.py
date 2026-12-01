@@ -19,7 +19,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from deskpilot.config import ConfigLoadError, DeskPilotConfig, PathsConfig, load_config
+from deskpilot.config import (
+    ConfigLoadError,
+    DeskPilotConfig,
+    PathsConfig,
+    load_config,
+    normalize_agent_name,
+)
 from deskpilot.core_bridge import DeskCore, default_dll_path
 
 if TYPE_CHECKING:
@@ -27,6 +33,53 @@ if TYPE_CHECKING:
     from deskpilot.scheduler import ProgressCardTracker, SubTaskSpec
 
 logger = logging.getLogger("deskpilot")
+
+
+_REPO_TARGET_PHRASES: tuple[str, ...] = (
+    "deskpilot项目",
+    "deskpilot仓库",
+    "e:\\deskpilot",
+    "e:/deskpilot",
+    "当前项目",
+    "这个仓库",
+    "当前仓库",
+    "本仓库",
+)
+
+
+def _should_target_deskpilot_repo(text: str) -> bool:
+    low = (text or "").lower()
+    return any(k in low for k in _REPO_TARGET_PHRASES)
+
+
+def _resolve_delegate_agent(spec: Any, default_agent: str) -> str:
+    """Resolve effective delegate target: 'antigravity' | 'chatgpt_desktop' | 'chatgpt_web'."""
+    params = getattr(spec, "params", {}) or {}
+    intent = str(getattr(spec, "intent", "") or "").strip().lower()
+    explicit_param = str(params.get("explicit_agent") or "").strip().lower()
+    raw_combined = " ".join(
+        str(x or "")
+        for x in (
+            getattr(spec, "raw_text", ""),
+            params.get("prompt", ""),
+            getattr(spec, "summary", ""),
+        )
+    ).lower()
+
+    if intent == "antigravity" or explicit_param in ("antigravity", "agy") or any(
+        k in raw_combined for k in ("antigravity", "agy")
+    ):
+        return "antigravity"
+
+    if "网页版" in raw_combined and ("chatgpt" in raw_combined or "gpt" in raw_combined):
+        return "chatgpt_web"
+
+    if explicit_param in ("chatgpt", "gpt", "chatgpt_desktop") or any(
+        k in raw_combined for k in ("chatgpt", "gpt")
+    ):
+        return "chatgpt_desktop"
+
+    return normalize_agent_name(default_agent)
 
 
 def _match_known_im_app(raw: str) -> str:
@@ -59,6 +112,7 @@ def _query_process_vram_mb() -> str:
             capture_output=True,
             text=True,
             timeout=4,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode != 0:
             return "n/a"
@@ -78,6 +132,7 @@ class DeskPilotApp:
     def __init__(self, config: DeskPilotConfig, *, event_bus: Any | None = None) -> None:
         from deskpilot.adapters.antigravity_ctl import AntigravityController
         from deskpilot.adapters.app_launcher import AppCatalog, AppLauncher
+        from deskpilot.adapters.chatgpt_desktop import ChatGPTDesktopController
         from deskpilot.adapters.chatgpt_web import ChatGPTWebExecutor
         from deskpilot.adapters.im_messenger import IMMessenger
         from deskpilot.asr_local import LocalASR
@@ -151,7 +206,28 @@ class DeskPilotApp:
             deliverables_export_root=config.paths.resolved_deliverables_dir(),
         )
         self.chatgpt = ChatGPTWebExecutor(self.core, self.scheduler, self.gateway, self.blackboard_pipeline.stage_runner)
+        self.chatgpt_desktop = ChatGPTDesktopController(
+            self.core,
+            self.scheduler,
+            app_launcher=self.app_launcher,
+        )
         self.blackboard_pipeline.chatgpt = self.chatgpt
+        self.blackboard_pipeline.chatgpt_desktop = self.chatgpt_desktop
+        self.blackboard_pipeline._default_agent_getter = lambda: self.config.agent.default_agent
+
+    def set_default_agent(self, agent: str) -> str:
+        canonical = normalize_agent_name(agent)
+        self.config.agent.default_agent = canonical
+        eb = getattr(self, "event_bus", None)
+        if eb is not None:
+            eb.emit(
+                "service_state",
+                component="agent",
+                state="updated",
+                default_agent=canonical,
+                detail=f"默认委派智能体已切换为：{canonical}",
+            )
+        return canonical
 
     async def await_revision_feedback(self, owner_open_id: str, job_id: str, timeout_s: float = 600.0) -> str:
         """Suspend a Phase 4 review round until the owner replies with voice/text feedback."""
@@ -562,7 +638,78 @@ class DeskPilotApp:
                         await self.gateway.send_image_bytes_async(owner_id, res.receipt_jpeg)
             return res
 
-        if spec.intent == "chatgpt":
+        if spec.intent in ("chatgpt", "delegate_agent", "antigravity"):
+            default_ag = getattr(getattr(self.config, "agent", None), "default_agent", "antigravity")
+            resolved_agent = _resolve_delegate_agent(spec, default_ag)
+
+            if resolved_agent == "antigravity":
+                prompt = str(spec.params.get("prompt") or spec.raw_text)
+                mode = str(spec.params.get("mode") or "window").lower()
+                if mode == "cli":
+                    res = await self.antigravity.run_cli_task(spec.task_id, prompt)
+                else:
+                    raw_low = (spec.raw_text or prompt).lower()
+                    continue_current = bool(spec.params.get("continue_task")) or any(
+                        k in raw_low for k in ("当前对话", "继续当前", "在当前会话", "接着聊", "继续刚才")
+                    )
+                    targets_repo = _should_target_deskpilot_repo(spec.raw_text or prompt)
+                    open_new = not continue_current
+                    use_projectless = open_new and (not targets_repo)
+                    res = await self.antigravity.send_to_window(
+                        spec.task_id,
+                        prompt,
+                        image_bytes=spec.image_bytes,
+                        open_new_chat=open_new,
+                        projectless=use_projectless,
+                        submit_after_paste=True,
+                        context_files=upstream_files,
+                        upstream_context=upstream_ctx,
+                    )
+                tracker.context_pool.record(
+                    task_id=spec.task_id,
+                    domain="software",
+                    intent="antigravity",
+                    summary=spec.summary,
+                    ok=res.ok,
+                    window_title=res.window_title,
+                    output_note=res.detail,
+                )
+                msg_line = f"🤖 Antigravity：{res.detail}"
+                if res.output_dir:
+                    msg_line += f"\n📁 专属产出目录：`{res.output_dir}`"
+                if owner_id:
+                    await self.gateway.send_text_async(owner_id, msg_line)
+                return res
+
+            if resolved_agent == "chatgpt_desktop" and getattr(self, "chatgpt_desktop", None) is not None:
+                prompt = str(spec.params.get("prompt") or spec.raw_text)
+                continue_current = bool(spec.params.get("continue_task")) or any(
+                    k in (spec.raw_text or prompt).lower() for k in ("当前对话", "继续当前", "继续刚才")
+                )
+                res = await self.chatgpt_desktop.send_to_window(
+                    spec.task_id,
+                    prompt,
+                    image_bytes=spec.image_bytes,
+                    open_new_chat=not continue_current,
+                    submit_after_paste=True,
+                    context_files=upstream_files,
+                    upstream_context=upstream_ctx,
+                )
+                tracker.context_pool.record(
+                    task_id=spec.task_id,
+                    domain="software",
+                    intent="chatgpt_desktop",
+                    summary=spec.summary,
+                    ok=res.ok,
+                    window_title=res.window_title,
+                    output_note=res.detail,
+                )
+                if owner_id:
+                    icon = "🤖" if res.ok else "⚠️"
+                    await self.gateway.send_text_async(owner_id, f"{icon} ChatGPT 桌面端：{res.detail}")
+                return res
+
+            # Fallback or explicit web ChatGPT (`chatgpt_web`)
             from deskpilot.adapters.chatgpt_web import ChatGPTResult
             from deskpilot.blackboard import IMAGE_SUFFIXES
 
@@ -610,52 +757,13 @@ class DeskPilotApp:
                 task_id=spec.task_id, domain="software", intent=spec.intent, summary=spec.summary,
                 ok=result.ok, output_note=result.reply or result.detail,
             )
-            if result.ok:
-                for offset in range(0, len(result.reply), 5000):
-                    await self.gateway.send_text_async(owner_id, result.reply[offset:offset + 5000])
-            elif result.status != "human_handoff":
-                await self.gateway.send_text_async(owner_id, f"⚠️ ChatGPT 委派失败：{result.detail}")
+            if owner_id:
+                if result.ok:
+                    for offset in range(0, len(result.reply), 5000):
+                        await self.gateway.send_text_async(owner_id, result.reply[offset:offset + 5000])
+                elif result.status != "human_handoff":
+                    await self.gateway.send_text_async(owner_id, f"⚠️ ChatGPT 委派失败：{result.detail}")
             return result
-
-        if spec.intent == "antigravity":
-            prompt = str(spec.params.get("prompt") or spec.raw_text)
-            mode = str(spec.params.get("mode") or "window").lower()
-            if mode == "cli":
-                res = await self.antigravity.run_cli_task(spec.task_id, prompt)
-            else:
-                raw_low = (spec.raw_text or prompt).lower()
-                continue_current = any(
-                    k in raw_low for k in ("当前对话", "继续当前", "在当前会话", "接着聊", "继续刚才")
-                )
-                targets_repo = any(
-                    k in raw_low for k in ("deskpilot", "当前项目", "这个仓库", "当前仓库", "本仓库")
-                )
-                open_new = not continue_current
-                use_projectless = open_new and (not targets_repo)
-                res = await self.antigravity.send_to_window(
-                    spec.task_id,
-                    prompt,
-                    image_bytes=spec.image_bytes,
-                    open_new_chat=open_new,
-                    projectless=use_projectless,
-                    submit_after_paste=True,
-                    context_files=upstream_files,
-                    upstream_context=upstream_ctx,
-                )
-            tracker.context_pool.record(
-                task_id=spec.task_id,
-                domain="software",
-                intent=spec.intent,
-                summary=spec.summary,
-                ok=res.ok,
-                window_title=res.window_title,
-                output_note=res.detail,
-            )
-            msg_line = f"🤖 Antigravity：{res.detail}"
-            if res.output_dir:
-                msg_line += f"\n📁 专属产出目录：`{res.output_dir}`"
-            await self.gateway.send_text_async(owner_id, msg_line)
-            return res
 
         if spec.intent == "complex_job":
             goal = str(spec.params.get("goal") or spec.raw_text)
@@ -711,6 +819,9 @@ class DeskPilotApp:
         stop_event: asyncio.Event | None = None,
         install_signal_handlers: bool = True,
         start_feishu_ws: bool = True,
+        ipc_port: int = 0,
+        ipc_token: str | None = None,
+        config_path: str | Path | None = None,
     ) -> None:
         eb = getattr(self, "event_bus", None)
         if eb is not None:
@@ -728,6 +839,26 @@ class DeskPilotApp:
                 raise
 
         active_stop = stop_event or asyncio.Event()
+        ipc_server = None
+        if int(ipc_port) > 0:
+            from deskpilot.ipc_server import LocalIpcServer
+            from deskpilot.telemetry import RuntimeEventBus
+
+            if self.event_bus is None:
+                self.event_bus = RuntimeEventBus(max_events=500)
+                self.gateway._event_bus = self.event_bus
+                if self.llm is not None:
+                    self.llm._event_bus = self.event_bus
+                eb = self.event_bus
+            ipc_server = LocalIpcServer(
+                self,
+                self.event_bus,
+                port=int(ipc_port),
+                auth_token=ipc_token,
+                config_path=config_path,
+                stop_event=active_stop,
+            )
+            await ipc_server.start()
 
         if install_signal_handlers:
             def _request_stop(*_args: object) -> None:
@@ -746,6 +877,8 @@ class DeskPilotApp:
         try:
             await active_stop.wait()
         finally:
+            if ipc_server is not None:
+                await ipc_server.stop()
             self.gateway.stop()
             self.core.shutdown()
             if eb is not None:
@@ -788,6 +921,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="DeskPilot multi-task desktop agent daemon")
     parser.add_argument("--config", default=None, help="Path to config.toml")
     parser.add_argument("--check", action="store_true", help="Run non-blocking startup self-check and exit")
+    parser.add_argument("--ipc-port", type=int, default=0, help="Enable loopback 127.0.0.1 WebSocket IPC on port (0=off)")
+    parser.add_argument("--ipc-token-env", default="", help="Env var name holding IPC auth token")
     args = parser.parse_args(argv)
 
     _configure_logging("INFO")
@@ -801,9 +936,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\n[配置错误]\n{exc}\n", file=sys.stderr)
         return 2
 
+    ipc_tok = os.environ.get(args.ipc_token_env, "").strip() if args.ipc_token_env else None
     _configure_logging(cfg.feishu.log_level)
     app = DeskPilotApp(cfg)
-    asyncio.run(app.run_forever())
+    asyncio.run(
+        app.run_forever(
+            ipc_port=int(args.ipc_port),
+            ipc_token=ipc_tok,
+            config_path=args.config,
+        )
+    )
     return 0
 
 

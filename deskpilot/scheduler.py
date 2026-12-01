@@ -669,10 +669,15 @@ class IntentSplitter:
             prev_was_web = bool(specs and specs[-1].intent == "web_task")
             cl_low = clause.lower()
             if _CHATGPT_DELEGATE.search(clause) or _CHATGPT_CONTINUE.search(clause) and "chatgpt" in cl_low:
+                explicit_agent = "chatgpt" if ("chatgpt" in cl_low or "gpt" in cl_low) else ""
                 specs.append(SubTaskSpec(
                     task_id=self._new_id("gpt"), intent="chatgpt", domain="software",
-                    summary=clause[:40], target="ChatGPT", raw_text=clause, image_bytes=attach_img,
-                    params={"prompt": clause, "continue_task": bool(_CHATGPT_CONTINUE.search(text))},
+                    summary=clause[:40], target="ChatGPT" if explicit_agent else "智能体", raw_text=clause, image_bytes=attach_img,
+                    params={
+                        "prompt": clause,
+                        "continue_task": bool(_CHATGPT_CONTINUE.search(text)),
+                        "explicit_agent": explicit_agent,
+                    },
                 ))
             elif any(k in cl_low for k in _SYSTEM_DOMAIN_KWS):
                 specs.append(

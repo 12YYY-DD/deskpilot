@@ -105,6 +105,27 @@ class AppsConfig(BaseModel):
     aliases: dict[str, str] = Field(default_factory=dict)
 
 
+def normalize_agent_name(value: object) -> Literal["antigravity", "chatgpt_desktop"]:
+    """Normalize agent aliases ('agy' -> 'antigravity', 'chatgpt'/'gpt' -> 'chatgpt_desktop')."""
+    raw = str(value or "antigravity").strip().lower()
+    if raw in ("antigravity", "agy", ""):
+        return "antigravity"
+    if raw in ("chatgpt_desktop", "chatgpt", "gpt", "chatgpt-desktop", "codex"):
+        return "chatgpt_desktop"
+    raise ValueError(
+        f"不支持的 default_agent='{value}'（仅允许 'antigravity' 或 'chatgpt_desktop'）。"
+    )
+
+
+class AgentConfig(BaseModel):
+    default_agent: Literal["antigravity", "chatgpt_desktop"] = "antigravity"
+
+    @field_validator("default_agent", mode="before")
+    @classmethod
+    def _normalize_default_agent(cls, v: object) -> Literal["antigravity", "chatgpt_desktop"]:
+        return normalize_agent_name(v)
+
+
 class SchedulerConfig(BaseModel):
     max_bg_concurrency: int = Field(default=4, ge=1, le=16)
     max_stage_steps: int = Field(default=10, ge=1, le=50)
@@ -164,6 +185,7 @@ class DeskPilotConfig(BaseModel):
     feishu: FeishuConfig = Field(default_factory=FeishuConfig)
     asr: ASRConfig = Field(default_factory=ASRConfig)
     deepseek: DeepSeekConfig = Field(default_factory=DeepSeekConfig)
+    agent: AgentConfig = Field(default_factory=AgentConfig)
     apps: AppsConfig = Field(default_factory=AppsConfig)
     scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig)
     paths: PathsConfig = Field(default_factory=PathsConfig)
@@ -354,6 +376,66 @@ def update_deepseek_models(
 
     updated_text = newline.join(lines) + (newline if original_text.endswith(("\n", "\r")) else "")
     # Validate TOML syntax strictly before overwriting disk file
+    tomllib.loads(updated_text)
+    path.write_text(updated_text, encoding="utf-8")
+    return path
+
+
+def update_default_agent(
+    config_path: str | Path | None = None,
+    default_agent: str = "antigravity",
+) -> Path:
+    """Safely update only `[agent] -> default_agent` in TOML without touching comments or secrets."""
+    path = Path(config_path) if config_path else Path(os.environ.get("DESKPILOT_CONFIG", DEFAULT_CONFIG_PATH))
+    if not path.is_file():
+        raise ConfigLoadError(format_missing_config_guide(path))
+
+    canonical = normalize_agent_name(default_agent)
+    original_text = path.read_text(encoding="utf-8")
+    newline = "\r\n" if "\r\n" in original_text else "\n"
+    lines = original_text.splitlines()
+
+    section_re = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
+    sec_start = -1
+    sec_end = len(lines)
+    for idx, line in enumerate(lines):
+        m = section_re.match(line)
+        if not m:
+            continue
+        sec_name = m.group(1).strip()
+        if sec_name == "agent":
+            sec_start = idx
+        elif sec_start != -1:
+            sec_end = idx
+            break
+
+    if sec_start == -1:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.append("[agent]")
+        lines.append(f'default_agent = "{canonical}"')
+    else:
+        replaced = False
+        for idx in range(sec_start + 1, sec_end):
+            line = lines[idx]
+            stripped = line.lstrip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            m_kv = re.match(
+                r'^(\s*default_agent\s*=\s*)(?:"[^"]*"|\'[^\']*\'|[^#\s]+)(\s*(?:#.*)?)$',
+                line,
+            )
+            if m_kv:
+                lines[idx] = f'{m_kv.group(1)}"{canonical}"{m_kv.group(2)}'
+                replaced = True
+                break
+        if not replaced:
+            insert_at = sec_end
+            while insert_at > sec_start + 1 and not lines[insert_at - 1].strip():
+                insert_at -= 1
+            lines.insert(insert_at, f'default_agent = "{canonical}"')
+
+    updated_text = newline.join(lines) + (newline if original_text.endswith(("\n", "\r")) else "")
     tomllib.loads(updated_text)
     path.write_text(updated_text, encoding="utf-8")
     return path

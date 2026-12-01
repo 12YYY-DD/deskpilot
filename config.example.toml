@@ -39,6 +39,10 @@ vision_base_url = ""
 vision_api_key = ""
 timeout_seconds = 60.0
 
+[agent]
+# 默认委派智能体：antigravity（Antigravity 本地桌面端）或 chatgpt_desktop（ChatGPT Windows 桌面端）
+default_agent = "antigravity"
+
 [apps]
 # 可选：自定义口语别名 -> 启动器/快捷方式关键词或可执行路径
 # "星铁" = "StarRail"
