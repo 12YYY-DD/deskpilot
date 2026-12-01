@@ -7,6 +7,7 @@ when `config.toml` is missing or `owner_open_id` is in first-run pairing mode.
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from pathlib import Path
 from typing import Literal
@@ -272,3 +273,87 @@ def load_config(config_path: str | Path | None = None, *, allow_missing_defaults
         return DeskPilotConfig.model_validate(raw)
     except ValidationError as exc:
         raise ConfigLoadError(f"配置项校验失败（{path}）：\n{exc}") from exc
+
+
+def _toml_escape_str(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def update_deepseek_models(
+    config_path: str | Path | None = None,
+    *,
+    reasoner_model: str | None = None,
+    chat_model: str | None = None,
+    flash_model: str | None = None,
+) -> Path:
+    """Safely update only `[deepseek]` model fields in TOML without touching comments or secrets."""
+    path = Path(config_path) if config_path else Path(os.environ.get("DESKPILOT_CONFIG", DEFAULT_CONFIG_PATH))
+    if not path.is_file():
+        raise ConfigLoadError(format_missing_config_guide(path))
+
+    updates: dict[str, str] = {}
+    for key, val in (
+        ("reasoner_model", reasoner_model),
+        ("chat_model", chat_model),
+        ("flash_model", flash_model),
+    ):
+        if val is not None:
+            cleaned = str(val).strip()
+            if cleaned:
+                updates[key] = cleaned
+
+    if not updates:
+        return path
+
+    original_text = path.read_text(encoding="utf-8")
+    newline = "\r\n" if "\r\n" in original_text else "\n"
+    lines = original_text.splitlines()
+
+    section_re = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
+    ds_start = -1
+    ds_end = len(lines)
+    for idx, line in enumerate(lines):
+        m = section_re.match(line)
+        if not m:
+            continue
+        sec_name = m.group(1).strip()
+        if sec_name == "deepseek":
+            ds_start = idx
+        elif ds_start != -1:
+            ds_end = idx
+            break
+
+    if ds_start == -1:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.append("[deepseek]")
+        for k, v in updates.items():
+            lines.append(f'{k} = "{_toml_escape_str(v)}"')
+    else:
+        remaining = dict(updates)
+        for idx in range(ds_start + 1, ds_end):
+            line = lines[idx]
+            stripped = line.lstrip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            for k in list(remaining.keys()):
+                m_kv = re.match(
+                    rf'^(\s*{re.escape(k)}\s*=\s*)(?:"[^"]*"|\'[^\']*\'|[^#\s]+)(\s*(?:#.*)?)$',
+                    line,
+                )
+                if m_kv:
+                    lines[idx] = f'{m_kv.group(1)}"{_toml_escape_str(remaining.pop(k))}"{m_kv.group(2)}'
+                    break
+        if remaining:
+            insert_at = ds_end
+            while insert_at > ds_start + 1 and not lines[insert_at - 1].strip():
+                insert_at -= 1
+            for k, v in remaining.items():
+                lines.insert(insert_at, f'{k} = "{_toml_escape_str(v)}"')
+                insert_at += 1
+
+    updated_text = newline.join(lines) + (newline if original_text.endswith(("\n", "\r")) else "")
+    # Validate TOML syntax strictly before overwriting disk file
+    tomllib.loads(updated_text)
+    path.write_text(updated_text, encoding="utf-8")
+    return path

@@ -340,12 +340,14 @@ class FeishuGateway:
         api_client: Any | None = None,
         auto_download_media: bool = True,
         pairing_printer: Callable[[str], None] | None = None,
+        event_bus: Any | None = None,
     ) -> None:
         self.config = config
         self._main_loop = main_loop
         self._on_message = on_message
         self._auto_download_media = auto_download_media
         self._pairing_printer = pairing_printer or (lambda s: print(s, flush=True))
+        self._event_bus = event_bus
 
         self._api_client = api_client
         self._ws_client: Any = None
@@ -367,6 +369,21 @@ class FeishuGateway:
         self.pairing_intercepts: int = 0
         self.rejected_card_clicks: int = 0
         self.last_pairing_open_id: str = ""
+
+    def _emit(self, kind: str, **payload: Any) -> None:
+        if self._event_bus is not None:
+            try:
+                self._event_bus.emit(kind, **payload)
+            except Exception:
+                pass
+
+    @property
+    def is_ws_running(self) -> bool:
+        return bool(
+            self._ws_thread is not None
+            and self._ws_thread.is_alive()
+            and not self._stop_requested.is_set()
+        )
 
     def _get_api_client(self) -> Any:
         if self._api_client is not None:
@@ -483,6 +500,15 @@ class FeishuGateway:
             duration_ms=int(raw_content.get("duration", 0) or 0),
             raw_content=raw_content,
         )
+        self._emit(
+            "feishu_in",
+            source="feishu",
+            msg_type=msg_type,
+            text=text_val,
+            file_name=incoming.file_name,
+            duration_ms=incoming.duration_ms,
+            message_id=message_id,
+        )
 
         loop = self._main_loop
         if loop is not None and not loop.is_closed():
@@ -588,7 +614,63 @@ class FeishuGateway:
             img_key=pending.img_key,
         )
         resp.card = card
+        self._emit(
+            "feishu_in",
+            source="feishu_card",
+            msg_type="card_action",
+            task_id=task_id,
+            action=action,
+            label=label,
+            approved=approved,
+        )
         return resp
+
+    def resolve_approval_local(self, task_id: str, action: str, label: str = "") -> bool:
+        """Resolve a pending approval card directly from the local desktop control center."""
+        from types import SimpleNamespace
+
+        owner_id = self.config.feishu.owner_open_id or "local_desktop_owner"
+        act_label = label or action
+        with self._pending_lock:
+            pending = self._pending_approvals.get(task_id)
+            if pending is None or pending.handled:
+                return False
+        if not self.config.is_pairing_mode:
+            fake_event = SimpleNamespace(
+                event=SimpleNamespace(
+                    operator=SimpleNamespace(open_id=owner_id),
+                    action=SimpleNamespace(
+                        value={"task_id": task_id, "action": action, "label": act_label}
+                    ),
+                )
+            )
+            self.handle_card_action(fake_event)
+            return True
+        with self._pending_lock:
+            pending = self._pending_approvals.get(task_id)
+            if pending is None or pending.handled:
+                return False
+            pending.handled = True
+        decision = ApprovalDecision(
+            task_id=task_id,
+            action=action,
+            label=act_label,
+            operator_open_id=owner_id,
+            value={"task_id": task_id, "action": action, "label": act_label},
+            timestamp_ms=int(time.time() * 1000),
+        )
+        if not pending.loop.is_closed():
+            pending.loop.call_soon_threadsafe(_resolve_future_if_pending, pending.future, decision)
+        self._emit(
+            "feishu_in",
+            source="desktop_card",
+            msg_type="card_action",
+            task_id=task_id,
+            action=action,
+            label=act_label,
+            approved=action.lower() in ("approve", "confirm", "ok", "yes", "submit", "send", "resume", "continue", "prefill"),
+        )
+        return True
 
     # --- Approval Future Lifecycle ---
 
@@ -752,7 +834,9 @@ class FeishuGateway:
         *,
         receive_id_type: str = "open_id",
     ) -> str:
-        return self._send_raw_message(receive_id, "text", {"text": text}, receive_id_type)
+        msg_id = self._send_raw_message(receive_id, "text", {"text": text}, receive_id_type)
+        self._emit("feishu_out", msg_type="text", text=text, message_id=msg_id)
+        return msg_id
 
     def send_image_bytes(
         self,
@@ -762,9 +846,11 @@ class FeishuGateway:
         receive_id_type: str = "open_id",
     ) -> str:
         image_key = self.upload_image_bytes(image_bytes)
-        return self._send_raw_message(
+        msg_id = self._send_raw_message(
             receive_id, "image", {"image_key": image_key}, receive_id_type
         )
+        self._emit("feishu_out", msg_type="image", size_bytes=len(image_bytes), message_id=msg_id)
+        return msg_id
 
     def send_file_path(
         self,
@@ -773,10 +859,13 @@ class FeishuGateway:
         *,
         receive_id_type: str = "open_id",
     ) -> str:
-        file_key = self.upload_file_path(file_path)
-        return self._send_raw_message(
+        p = Path(file_path)
+        file_key = self.upload_file_path(p)
+        msg_id = self._send_raw_message(
             receive_id, "file", {"file_key": file_key}, receive_id_type
         )
+        self._emit("feishu_out", msg_type="file", file_name=p.name, file_path=str(p), message_id=msg_id)
+        return msg_id
 
     def send_approval_card(
         self,
@@ -816,6 +905,22 @@ class FeishuGateway:
         except Exception:
             self.cancel_approval_waiter(task_id)
             raise
+        opts_list = [dict(o) for o in (options or DEFAULT_APPROVAL_OPTIONS)]
+        self._emit(
+            "feishu_out",
+            msg_type="approval_card",
+            task_id=task_id,
+            title=title,
+            summary=action_summary,
+            message_id=msg_id,
+        )
+        self._emit(
+            "approval_pending",
+            task_id=task_id,
+            title=title,
+            summary=action_summary,
+            options=opts_list,
+        )
         return msg_id, fut
 
     def send_progress_card(
@@ -831,7 +936,15 @@ class FeishuGateway:
         if not target_id:
             raise FeishuGatewayError("Cannot send progress card: receive_id / owner_open_id is empty")
         card = build_progress_card_payload(title, tasks, header_template=header_template)
-        return self._send_raw_message(target_id, "interactive", card, receive_id_type)
+        msg_id = self._send_raw_message(target_id, "interactive", card, receive_id_type)
+        self._emit(
+            "feishu_out",
+            msg_type="progress_card",
+            title=title,
+            tasks=[dict(t) for t in tasks],
+            message_id=msg_id,
+        )
+        return msg_id
 
     def update_progress_card(
         self,
@@ -985,11 +1098,14 @@ class FeishuGateway:
             logger.info("[Feishu] Starting WebSocket long connection (owner whitelist active).")
 
         try:
+            self._emit("service_state", component="feishu_ws", state="running", detail="飞书 WebSocket 长连接已启动")
             self._ws_client.start()
         except Exception as exc:
             if not self._stop_requested.is_set():
                 logger.exception("[Feishu] WebSocket loop exited unexpectedly: %s", exc)
+                self._emit("service_state", component="feishu_ws", state="error", detail=str(exc))
         finally:
+            self._emit("service_state", component="feishu_ws", state="stopped", detail="飞书 WebSocket 长连接已停止")
             try:
                 ws_loop.close()
             except Exception:
