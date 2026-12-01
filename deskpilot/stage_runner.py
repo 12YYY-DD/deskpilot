@@ -37,6 +37,7 @@ from deskpilot.guardrails import (
     RiskLevel,
     capture_red_box_preview,
     detect_human_handoff_gate,
+    detect_transition_loading,
     evaluate_action,
     find_passwordless_entry_button,
     verify_before_commit_async,
@@ -635,8 +636,11 @@ class StageRunner:
         prev_uia_sig: tuple[tuple[str, str, str], ...] | None = None
         prev_executed_input = False
         passwordless_clicked = False
+        loading_waits = 0
+        step_idx = 0
 
-        for step_idx in range(1, limit + 1):
+        while step_idx < limit:
+            step_idx += 1
             # -----------------------------------------------------------------
             # 1. Short-slice DesktopSeatLock: Observe active surface UIA & compliance gate
             # -----------------------------------------------------------------
@@ -668,6 +672,11 @@ class StageRunner:
                     if (handoff is None and not passwordless_clicked)
                     else None
                 )
+                loading_kw = (
+                    detect_transition_loading(snap.elements, window_title=snap.window_title)
+                    if (handoff is None and entry_btn is None)
+                    else ""
+                )
                 if entry_btn is not None:
                     await asyncio.to_thread(self.core.click, *entry_btn.center)
                     clicks_executed += 1
@@ -677,6 +686,24 @@ class StageRunner:
             if entry_btn is not None:
                 await asyncio.sleep(0.45)
                 continue
+
+            if loading_kw and loading_waits < 10:
+                loading_waits += 1
+                step_idx -= 1  # Do not consume an LLM step budget while waiting on transient splash
+                await asyncio.sleep(0.6)
+                try:
+                    refreshed_win = await asyncio.to_thread(
+                        _resolve_target_window,
+                        self.core,
+                        last_title or stage_goal,
+                        allowed_processes=allowed_processes,
+                    )
+                    if refreshed_win is not None and refreshed_win.hwnd != 0:
+                        active_hwnd = refreshed_win.hwnd
+                except Exception:
+                    pass
+                continue
+            loading_waits = 0
 
             if handoff is not None:
                 resumed, preview = await self._notify_human_handoff(

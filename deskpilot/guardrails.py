@@ -113,6 +113,23 @@ PASSWORDLESS_ENTRY_KEYWORDS: tuple[str, ...] = (
     "continue as",
 )
 
+# Transient post-login / splash loading markers (non-blocking wait for main window handoff)
+TRANSITION_LOADING_KEYWORDS: tuple[str, ...] = (
+    "正在进入",
+    "正在登录",
+    "登录中",
+    "正在加载",
+    "加载中",
+    "正在连接",
+    "连接中",
+    "正在启动",
+    "初始化中",
+    "signing in",
+    "logging in",
+    "loading...",
+    "connecting",
+)
+
 # Red-light Chinese substrings (matched directly)
 RED_LIGHT_ZH_KEYWORDS: tuple[str, ...] = (
     "发送",
@@ -248,6 +265,32 @@ def find_passwordless_entry_button(
     if detect_human_handoff_gate(window_title=window_title, elements=elements) is not None:
         return None
     return _find_raw_passwordless_button(elements)
+
+
+def detect_transition_loading(
+    elements: Sequence[UIElement],
+    *,
+    window_title: str = "",
+) -> str:
+    """Pure read-only detector for transient login/splash loading windows.
+
+    Returns the matched transition loading keyword if present in window title or
+    visible UIA element name/value, otherwise returns "".
+    """
+    texts: list[str] = []
+    if window_title:
+        texts.append(window_title)
+    for el in elements:
+        if el.name:
+            texts.append(el.name)
+        if el.value:
+            texts.append(el.value)
+    for raw in texts:
+        low = raw.lower()
+        for kw in TRANSITION_LOADING_KEYWORDS:
+            if kw.lower() in low:
+                return kw
+    return ""
 
 
 def _is_chat_or_form_submit_key(action: dict[str, Any]) -> str:

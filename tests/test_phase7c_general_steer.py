@@ -36,6 +36,7 @@ from deskpilot.gateway_feishu import FeishuGateway, IncomingMessage
 from deskpilot.guardrails import (
     RiskLevel,
     detect_human_handoff_gate,
+    detect_transition_loading,
     find_passwordless_entry_button,
 )
 from deskpilot.ipc_server import LocalIpcServer
@@ -493,6 +494,165 @@ async def test_gate5_live_steering_and_supersede() -> None:
     print(f"[Gate 5] Live Steering & Supersede: cancel+supersede+ipc_banner_clear+context_inject=PASS, gpu_vram={vram_mb} MB -> PASS")
 
 
+# =============================================================================
+# Gate 6: Post-Login Transition Splash -> Main Window HWND Handoff
+# =============================================================================
+
+async def test_gate6_splash_to_main_hwnd_handoff() -> None:
+    assert detect_transition_loading([UIElement(1, "Text", "正在进入", "", (10, 10, 120, 40))]) == "正在进入"
+    assert detect_transition_loading([UIElement(1, "Button", "发送", "", (10, 10, 80, 40))]) == ""
+
+    # 6a. Full real-host sequence: old login splash (6360350) -> click "进入微信" ->
+    #     poll #1: 6360350 shows "正在进入" -> poll #2: 6360350 destroyed, main window 8888888 (960x680) appears ->
+    #     IMMessenger switches HWND to 8888888, NEVER draws red box on 6360350, approves & sends on 8888888!
+    OLD_HWND = 6360350
+    NEW_HWND = 8888888
+
+    class _HandoffCore:
+        def __init__(self, *, phone_confirm_after_click: bool = False) -> None:
+            self.phone_confirm_after_click = phone_confirm_after_click
+            self.clicked_entry = False
+            self.poll_after_click = 0
+            self.clicks: list[tuple[int, int]] = []
+            self.red_box_hwnds: list[int] = []
+            self.focused_hwnds: list[int] = []
+
+        def is_human_takeover(self) -> TakeoverState:
+            return TakeoverState(False, "", 0.0, 0)
+
+        def list_windows(self) -> list[WindowEntry]:
+            if not self.clicked_entry:
+                return [WindowEntry(OLD_HWND, "微信", 701, (600, 300, 960, 740), False, True)]
+            if self.phone_confirm_after_click:
+                return [WindowEntry(OLD_HWND, "微信", 701, (600, 300, 960, 740), False, True)]
+            self.poll_after_click += 1
+            if self.poll_after_click == 1:
+                return [WindowEntry(OLD_HWND, "微信", 701, (600, 300, 960, 740), False, True)]
+            # Poll >= 2: old login splash destroyed, brand-new main window 8888888 (960x680) appears!
+            return [WindowEntry(NEW_HWND, "微信", 701, (100, 100, 1060, 780), False, True)]
+
+        def focus_window(self, hwnd: int, wait_settled_ms: int = 0) -> int:
+            self.focused_hwnds.append(hwnd)
+            return 0
+
+        def uia_snapshot(self, hwnd: int = 0, max_elements: int = 120) -> UIASnapshot:
+            if hwnd == OLD_HWND:
+                if not self.clicked_entry:
+                    return UIASnapshot(
+                        "微信",
+                        OLD_HWND,
+                        (600, 300, 960, 740),
+                        3.0,
+                        [
+                            UIElement(1, "Button", "进入微信", "", (700, 500, 860, 540), enabled=True),
+                            UIElement(2, "Button", "切换账号", "", (700, 560, 860, 590), enabled=True),
+                        ],
+                    )
+                if self.phone_confirm_after_click:
+                    return UIASnapshot(
+                        "微信",
+                        OLD_HWND,
+                        (600, 300, 960, 740),
+                        3.0,
+                        [UIElement(1, "Text", "请在手机上确认", "", (680, 460, 880, 500), enabled=True)],
+                    )
+                if self.poll_after_click >= 2:
+                    raise RuntimeError(f"HWND {OLD_HWND} already destroyed")
+                return UIASnapshot(
+                    "微信",
+                    OLD_HWND,
+                    (600, 300, 960, 740),
+                    3.0,
+                    [UIElement(1, "Text", "正在进入", "", (720, 480, 840, 520), enabled=True)],
+                )
+            # Main window 8888888 (960x680)
+            return UIASnapshot(
+                "微信",
+                NEW_HWND,
+                (100, 100, 1060, 780),
+                3.0,
+                [
+                    UIElement(1, "Edit", "搜索", "", (120, 120, 320, 150), enabled=True),
+                    UIElement(2, "ListItem", "张三", "", (120, 170, 320, 220), enabled=True),
+                    UIElement(3, "Text", "张三", "", (380, 120, 520, 150), enabled=True),
+                    UIElement(4, "Edit", "输入", "", (380, 600, 980, 700), enabled=True),
+                    UIElement(5, "Button", "发送(S)", "", (960, 720, 1040, 760), enabled=True),
+                ],
+            )
+
+        def click(self, x: int, y: int, button: str = "left") -> None:
+            self.clicks.append((x, y))
+            if (x, y) == (780, 520):
+                self.clicked_entry = True
+
+        def hotkey(self, keys: list[str], allow_esc: bool = False) -> None:
+            pass
+
+        def key(self, key_name: str, allow_esc: bool = False) -> None:
+            pass
+
+        def paste_text_atomic(self, text: str, restore_clipboard: bool = True) -> None:
+            pass
+
+        def capture_screen(self, target_hwnd: int = 0, boxes: Any = None, fmt: str = "jpeg", quality: int = 82) -> CaptureResult:
+            if boxes:
+                self.red_box_hwnds.append(target_hwnd)
+            return CaptureResult(b"\xff\xd8\xff\xd9", 960, 680, 0, 0, "mock", "jpeg", 0, 1.0)
+
+    cfg = DeskPilotConfig(feishu=FeishuConfig(owner_open_id="ou_g6"))
+    fake_api = _MockFeishuAPI()
+    gw = FeishuGateway(cfg, api_client=fake_api)
+    gw.set_main_loop(asyncio.get_running_loop())
+
+    core_ok = _HandoffCore(phone_confirm_after_click=False)
+    sched_ok = ResourceLockScheduler(core_ok, gateway=gw)  # type: ignore[arg-type]
+    im_ok = IMMessenger(core_ok, sched_ok, gw)  # type: ignore[arg-type]
+
+    async def _auto_approve() -> None:
+        for _ in range(80):
+            if gw.pending_approval_count > 0:
+                gw.resolve_approval_local("im-send-g6-handoff", "approve")
+                return
+            await asyncio.sleep(0.05)
+
+    approver = asyncio.create_task(_auto_approve())
+    res_ok = await im_ok.send_message(
+        "g6-handoff",
+        app_name="微信",
+        recipient="张三",
+        text="你好",
+        approval_timeout_s=5.0,
+        receive_id="ou_g6",
+    )
+    await approver
+
+    assert res_ok.ok and res_ok.status == "sent", f"Expected sent after handoff, got {res_ok}"
+    assert res_ok.target_hwnd == NEW_HWND, f"Expected target_hwnd={NEW_HWND}, got {res_ok.target_hwnd}"
+    assert OLD_HWND not in core_ok.red_box_hwnds, f"NEVER draw red box on old splash {OLD_HWND}! got {core_ok.red_box_hwnds}"
+    assert core_ok.red_box_hwnds == [NEW_HWND], f"Expected red box ONLY on {NEW_HWND}, got {core_ok.red_box_hwnds}"
+
+    # 6b. Phone confirmation after clicking "进入微信" -> 0 further clicks, immediate human_handoff!
+    core_phone = _HandoffCore(phone_confirm_after_click=True)
+    sched_phone = ResourceLockScheduler(core_phone, gateway=gw)  # type: ignore[arg-type]
+    im_phone = IMMessenger(core_phone, sched_phone, gw)  # type: ignore[arg-type]
+    res_phone = await im_phone.send_message(
+        "g6-phone",
+        app_name="微信",
+        recipient="张三",
+        text="你好",
+        approval_timeout_s=5.0,
+        receive_id="ou_g6",
+    )
+    assert not res_phone.ok and res_phone.status == "human_handoff", f"Expected human_handoff, got {res_phone}"
+    assert len(core_phone.clicks) == 1, f"Expected strictly 1 click (entry) + 0 clicks after phone_confirm, got {core_phone.clicks}"
+    assert core_phone.red_box_hwnds == [], f"Expected 0 red boxes on human_handoff, got {core_phone.red_box_hwnds}"
+
+    print(
+        f"[Gate 6] Splash->Main HWND handoff: {OLD_HWND}->{NEW_HWND}, red_box_hwnds={core_ok.red_box_hwnds}, "
+        f"phone_confirm_clicks={len(core_phone.clicks)} -> PASS"
+    )
+
+
 async def _run_all() -> int:
     print("=" * 74)
     print("DeskPilot Phase 7C: Passwordless Entry, Replace, Control/Payload & Live Steering")
@@ -502,8 +662,9 @@ async def _run_all() -> int:
     await test_gate3_im_control_payload_split_and_clear()
     await test_gate4_media_memory_and_targeted_screenshot()
     await test_gate5_live_steering_and_supersede()
+    await test_gate6_splash_to_main_hwnd_handoff()
     print("=" * 74)
-    print("ALL PHASE 7C GATES PASSED (5/5)!")
+    print("ALL PHASE 7C GATES PASSED (6/6)!")
     print("=" * 74)
     return 0
 
