@@ -75,7 +75,7 @@ def _query_process_vram_mb() -> str:
 class DeskPilotApp:
     """Top-level async daemon coordinating all five architecture layers."""
 
-    def __init__(self, config: DeskPilotConfig) -> None:
+    def __init__(self, config: DeskPilotConfig, *, event_bus: Any | None = None) -> None:
         from deskpilot.adapters.antigravity_ctl import AntigravityController
         from deskpilot.adapters.app_launcher import AppCatalog, AppLauncher
         from deskpilot.adapters.chatgpt_web import ChatGPTWebExecutor
@@ -88,11 +88,14 @@ class DeskPilotApp:
         from deskpilot.scheduler import ConversationHistory, IntentSplitter, ResourceLockScheduler
 
         self.config = config
+        self.event_bus = event_bus
         config.paths.ensure_output_dirs()
         self.core = DeskCore()
         self.asr = LocalASR(config.asr)
-        self.llm = DeepSeekClient(config.deepseek) if config.deepseek.api_key else None
-        self.gateway = FeishuGateway(config, on_message=self.handle_incoming_message)
+        self.llm = DeepSeekClient(config.deepseek, event_bus=self.event_bus) if config.deepseek.api_key else None
+        self.gateway = FeishuGateway(
+            config, on_message=self.handle_incoming_message, event_bus=self.event_bus
+        )
         self.scheduler = ResourceLockScheduler(
             self.core,
             gateway=self.gateway,
@@ -204,6 +207,15 @@ class DeskPilotApp:
                     return
                 asr_res = await self.asr.transcribe_bytes_async(msg.binary_bytes)
                 command_text = asr_res.text.strip()
+                eb = getattr(self, "event_bus", None)
+                if eb is not None:
+                    eb.emit(
+                        "feishu_in",
+                        source="feishu_audio",
+                        msg_type="audio_transcript",
+                        text=command_text,
+                        transcribe_ms=round(float(asr_res.transcribe_ms), 1),
+                    )
                 await self.gateway.send_text_async(
                     owner_id,
                     f"🎙️ 语音识别（{asr_res.transcribe_ms:.0f} ms，0 MB 显存）：{command_text or '(空)'}",
@@ -251,8 +263,80 @@ class DeskPilotApp:
             except Exception:
                 pass
 
+    async def submit_local_command(
+        self,
+        text: str,
+        *,
+        mirror_to_feishu: bool = True,
+    ) -> list[Any]:
+        """Run a command from the local desktop UI through the exact same splitter/scheduler pipeline."""
+        command_text = (text or "").strip()
+        if not command_text:
+            return []
+
+        eb = getattr(self, "event_bus", None)
+        if eb is not None:
+            eb.emit("feishu_in", source="desktop_ui", msg_type="text", text=command_text)
+
+        owner_id = self.config.feishu.owner_open_id if mirror_to_feishu else ""
+        can_send_feishu = bool(
+            mirror_to_feishu
+            and owner_id
+            and (
+                getattr(self.gateway, "_api_client", None) is not None
+                or (self.config.feishu.app_id and self.config.feishu.app_secret)
+            )
+        )
+
+        if self._try_route_revision_feedback(owner_id or "local_desktop_owner", command_text):
+            note = "📝 已收到修改意见，正在写入黑板并驱动新一轮 Antigravity 打磨…"
+            if can_send_feishu:
+                try:
+                    await self.gateway.send_text_async(owner_id, note)
+                except Exception:
+                    if eb is not None:
+                        eb.emit("feishu_out", msg_type="text", text=note, source="desktop_ui")
+            elif eb is not None:
+                eb.emit("feishu_out", msg_type="text", text=note, source="desktop_ui")
+            return ["revision_routed"]
+
+        hist_obj = getattr(self, "history", None)
+        recent_hist = hist_obj.format_history() if hist_obj is not None else ""
+        if recent_hist:
+            subtasks = await self.splitter.split(command_text, recent_history=recent_hist)
+        else:
+            subtasks = await self.splitter.split(command_text)
+
+        if not self.scheduler.active_tasks and not self.scheduler.is_seat_locked:
+            await asyncio.to_thread(self.core.reset_human_takeover)
+
+        prev_gw = self.scheduler.gateway
+        prev_no_fs = getattr(self, "_local_no_feishu", False)
+        if not can_send_feishu:
+            self.scheduler.gateway = None
+            self._local_no_feishu = True
+        try:
+            results, tracker = await self.scheduler.submit_batch(
+                subtasks,
+                self._execute_subtask,
+                batch_title=f"⚡ DeskPilot 本地任务（{len(subtasks)} 项）",
+                receive_id=(owner_id if can_send_feishu else None),
+            )
+        finally:
+            self.scheduler.gateway = prev_gw
+            self._local_no_feishu = prev_no_fs
+
+        if hist_obj is not None:
+            hist_obj.add_turn(command_text, tracker.context_pool)
+
+        if not can_send_feishu and eb is not None:
+            summary_txt = tracker.context_pool.format_upstream_context() or f"已完成 {len(subtasks)} 项本地任务。"
+            eb.emit("feishu_out", msg_type="text", text=summary_txt, source="desktop_ui")
+
+        return results
+
     async def _execute_subtask(self, spec: SubTaskSpec, tracker: ProgressCardTracker) -> Any:
-        owner_id = self.config.feishu.owner_open_id
+        owner_id = "" if getattr(self, "_local_no_feishu", False) else self.config.feishu.owner_open_id
         hist_obj = getattr(self, "history", None)
         recent_hist = hist_obj.format_history() if hist_obj is not None else ""
         batch_upstream = tracker.context_pool.format_upstream_context()
@@ -281,25 +365,47 @@ class DeskPilotApp:
                 saved_path.write_bytes(cap.data)
             except OSError as exc:
                 logger.debug("[DeskPilotApp] Failed saving screenshot archive: %s", exc)
-            await self.gateway.send_image_bytes_async(owner_id, cap.data)
+            if owner_id:
+                await self.gateway.send_image_bytes_async(owner_id, cap.data)
             tracker.context_pool.record(
                 task_id=spec.task_id,
                 domain=spec.domain,
                 intent=spec.intent,
                 summary=spec.summary,
                 ok=True,
+                output_note=f"已截取桌面画面（{saved_path or '内存'}）",
                 screenshot_path=saved_path,
                 image_bytes=cap.data,
             )
             return cap
 
         if spec.intent == "status":
-            await self.gateway.send_text_async(owner_id, "📊 当前状态：\n" + self.scheduler.status_summary())
+            status_txt = "📊 当前状态：\n" + self.scheduler.status_summary()
+            if owner_id:
+                await self.gateway.send_text_async(owner_id, status_txt)
+            tracker.context_pool.record(
+                task_id=spec.task_id,
+                domain="system",
+                intent="status",
+                summary=spec.summary,
+                ok=True,
+                output_note=status_txt,
+            )
             return "status_sent"
 
         if spec.intent == "reset_takeover":
             await asyncio.to_thread(self.core.reset_human_takeover)
-            await self.gateway.send_text_async(owner_id, "✅ 已复位真人物理让权标志，恢复自动调度。")
+            rst_txt = "✅ 已复位真人物理让权标志，恢复自动调度。"
+            if owner_id:
+                await self.gateway.send_text_async(owner_id, rst_txt)
+            tracker.context_pool.record(
+                task_id=spec.task_id,
+                domain="system",
+                intent="reset_takeover",
+                summary=spec.summary,
+                ok=True,
+                output_note=rst_txt,
+            )
             return "takeover_reset"
 
         # ---------------------------------------------------------------------
@@ -599,29 +705,51 @@ class DeskPilotApp:
             )
         return res
 
-    async def run_forever(self) -> None:
+    async def run_forever(
+        self,
+        *,
+        stop_event: asyncio.Event | None = None,
+        install_signal_handlers: bool = True,
+        start_feishu_ws: bool = True,
+    ) -> None:
+        eb = getattr(self, "event_bus", None)
+        if eb is not None:
+            eb.emit("service_state", component="daemon", state="starting", detail="正在初始化 DeskCore 与飞书网关…")
+
         self.core.init(enable_takeover_hook=True)
         loop = asyncio.get_running_loop()
         self.gateway.set_main_loop(loop)
-        self.gateway.start_background(main_loop=loop)
-
-        stop_event = asyncio.Event()
-
-        def _request_stop(*_args: object) -> None:
-            loop.call_soon_threadsafe(stop_event.set)
-
-        for sig in (signal.SIGINT, signal.SIGTERM):
+        if start_feishu_ws:
             try:
-                signal.signal(sig, _request_stop)
-            except Exception:
-                pass
+                self.gateway.start_background(main_loop=loop)
+            except Exception as exc:
+                if eb is not None:
+                    eb.emit("service_state", component="feishu_ws", state="error", detail=str(exc))
+                raise
 
-        logger.info("DeskPilot daemon running (VRAM=%s). Press Ctrl+C to stop.", _query_process_vram_mb())
+        active_stop = stop_event or asyncio.Event()
+
+        if install_signal_handlers:
+            def _request_stop(*_args: object) -> None:
+                loop.call_soon_threadsafe(active_stop.set)
+
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    signal.signal(sig, _request_stop)
+                except Exception:
+                    pass
+
+        vram_str = _query_process_vram_mb()
+        logger.info("DeskPilot daemon running (VRAM=%s). Press Ctrl+C to stop.", vram_str)
+        if eb is not None:
+            eb.emit("service_state", component="daemon", state="running", detail=f"服务运行中（GPU 显存 {vram_str}）")
         try:
-            await stop_event.wait()
+            await active_stop.wait()
         finally:
             self.gateway.stop()
             self.core.shutdown()
+            if eb is not None:
+                eb.emit("service_state", component="daemon", state="stopped", detail="服务已优雅停止")
             logger.info("DeskPilot daemon stopped cleanly.")
 
 

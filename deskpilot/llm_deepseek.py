@@ -227,10 +227,52 @@ class DeepSeekClient:
         *,
         client: Any | None = None,
         vision_client: Any | None = None,
+        event_bus: Any | None = None,
     ) -> None:
         self.config = config or DeepSeekConfig()
         self._client = client
         self._vision_client = vision_client
+        self._event_bus = event_bus
+
+    def update_models(
+        self,
+        *,
+        reasoner_model: str | None = None,
+        chat_model: str | None = None,
+        flash_model: str | None = None,
+    ) -> None:
+        if reasoner_model is not None and reasoner_model.strip():
+            self.config.reasoner_model = reasoner_model.strip()
+        if chat_model is not None and chat_model.strip():
+            self.config.chat_model = chat_model.strip()
+        if flash_model is not None and flash_model.strip():
+            self.config.flash_model = flash_model.strip()
+
+    @staticmethod
+    def _extract_usage(resp: Any) -> tuple[int, int]:
+        usage_obj = getattr(resp, "usage", None)
+        if usage_obj is None:
+            return (0, 0)
+        return (
+            int(getattr(usage_obj, "prompt_tokens", 0) or 0),
+            int(getattr(usage_obj, "completion_tokens", 0) or 0),
+        )
+
+    def _emit_model_call(self, tier: str, model: str, elapsed_ms: float, resp: Any) -> None:
+        if self._event_bus is None:
+            return
+        ptok, ctok = self._extract_usage(resp)
+        try:
+            self._event_bus.emit(
+                "model_call",
+                tier=tier,
+                model=model,
+                elapsed_ms=round(float(elapsed_ms), 1),
+                prompt_tokens=ptok,
+                completion_tokens=ctok,
+            )
+        except Exception:
+            pass
 
     def _get_client(self) -> Any:
         if self._client is not None:
@@ -300,12 +342,14 @@ class DeepSeekClient:
                 "prompt_tokens": int(getattr(usage_obj, "prompt_tokens", 0) or 0),
                 "completion_tokens": int(getattr(usage_obj, "completion_tokens", 0) or 0),
             }
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self._emit_model_call("reasoner", self.config.reasoner_model, elapsed_ms, resp)
         return ReasonerResult(
             content=content,
             reasoning_content=reasoning,
             model=self.config.reasoner_model,
             usage=usage,
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            elapsed_ms=elapsed_ms,
         )
 
     async def step_action(
@@ -390,13 +434,15 @@ class DeepSeekClient:
         action = parsed.get("action") if isinstance(parsed.get("action"), dict) else {}
         done = bool(parsed.get("done", False)) or (action.get("type") == "done")
         thought = str(parsed.get("thought", "") or "")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self._emit_model_call("step_action", model_used, elapsed_ms, resp)
         return StepActionResult(
             thought=thought,
             action=action,
             done=done,
             raw_text=raw_text,
             model=model_used,
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            elapsed_ms=elapsed_ms,
         )
 
     async def split_intents(
@@ -408,6 +454,7 @@ class DeepSeekClient:
         max_tokens: int = 512,
     ) -> list[dict[str, Any]]:
         """Tier 2 (`deepseek-flash`): split a compound user sentence into ordered/concurrent sub-tasks."""
+        t0 = time.perf_counter()
         client = self._get_client()
         prompt = f"用户指令：{user_text}\n是否附带图片：{'是' if has_image else '否'}"
         if recent_history:
@@ -426,6 +473,7 @@ class DeepSeekClient:
             response_format={"type": "json_object"},
             **_flash_thinking_kwargs(self.config.chat_model),
         )
+        self._emit_model_call("splitter", self.config.chat_model, (time.perf_counter() - t0) * 1000.0, resp)
         raw_text = str(getattr(resp.choices[0].message, "content", "") or "")
         parsed = extract_json_object(raw_text)
         tasks = parsed.get("tasks")
@@ -464,6 +512,8 @@ class DeepSeekClient:
                 **_flash_thinking_kwargs(self.config.flash_model),
             )
             text = str(getattr(resp.choices[0].message, "content", "") or "").strip()
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self._emit_model_call("vision", self.config.flash_model, elapsed_ms, resp)
             return VisionResult(
                 ok=True,
                 text=text,
@@ -472,7 +522,7 @@ class DeepSeekClient:
                 width=w,
                 height=h,
                 compressed_bytes=comp_len,
-                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                elapsed_ms=elapsed_ms,
             )
         except Exception as exc:
             logger.warning("[DeepSeek Vision] inspect_image degraded gracefully: %s", exc)
