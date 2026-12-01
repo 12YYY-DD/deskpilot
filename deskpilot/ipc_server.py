@@ -125,6 +125,7 @@ class LocalIpcServer:
         self._server: Server | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._clients: set[ServerConnection] = set()
+        self._client_locks: dict[ServerConnection, asyncio.Lock] = {}
         self._unsub: Callable[[], None] | None = None
         self._service_state: str = "running"
         self._feishu_ws_state: str = "stopped"
@@ -239,16 +240,25 @@ class LocalIpcServer:
             return
         self._loop.create_task(self._broadcast_and_sync(frame))
 
+    async def _send_locked(self, ws: ServerConnection, text: str) -> None:
+        lock = self._client_locks.get(ws)
+        if lock is not None:
+            async with lock:
+                await ws.send(text)
+        else:
+            await ws.send(text)
+
     async def _broadcast_and_sync(self, frame: str) -> None:
         if self._clients:
             dead: list[ServerConnection] = []
             for ws in list(self._clients):
                 try:
-                    await ws.send(frame)
+                    await self._send_locked(ws, frame)
                 except Exception:
                     dead.append(ws)
             for ws in dead:
                 self._clients.discard(ws)
+                self._client_locks.pop(ws, None)
         self.mirror.write_snapshot(self.build_snapshot())
 
     # -------------------------------------------------------------------------
@@ -288,7 +298,50 @@ class LocalIpcServer:
             await ws.close(4001, "Unauthorized")
             return
 
+        send_lock = asyncio.Lock()
         self._clients.add(ws)
+        self._client_locks[ws] = send_lock
+        pending_tasks: set[asyncio.Task[None]] = set()
+
+        async def _dispatch_cmd(req: dict[str, Any]) -> None:
+            req_id = str(req.get("id") or "")
+            method = str(req.get("method") or "").strip()
+            params = req.get("params") if isinstance(req.get("params"), dict) else {}
+            handler = self._commands.get(method)
+            if handler is None:
+                resp_obj = {
+                    "type": "resp",
+                    "protocol": IPC_PROTOCOL_VERSION,
+                    "id": req_id,
+                    "ok": False,
+                    "data": None,
+                    "error": f"Unknown command: {method}",
+                }
+            else:
+                try:
+                    data = await handler(params)
+                    resp_obj = {
+                        "type": "resp",
+                        "protocol": IPC_PROTOCOL_VERSION,
+                        "id": req_id,
+                        "ok": True,
+                        "data": sanitize_payload(data),
+                        "error": None,
+                    }
+                except Exception as exc:
+                    resp_obj = {
+                        "type": "resp",
+                        "protocol": IPC_PROTOCOL_VERSION,
+                        "id": req_id,
+                        "ok": False,
+                        "data": None,
+                        "error": str(exc),
+                    }
+            try:
+                await self._send_locked(ws, json.dumps(resp_obj, ensure_ascii=False))
+            except Exception:
+                pass
+
         try:
             async for raw in ws:
                 if not isinstance(raw, str):
@@ -296,7 +349,8 @@ class LocalIpcServer:
                 try:
                     req = json.loads(raw)
                 except json.JSONDecodeError:
-                    await ws.send(
+                    await self._send_locked(
+                        ws,
                         json.dumps(
                             {
                                 "type": "resp",
@@ -307,49 +361,24 @@ class LocalIpcServer:
                                 "error": "Invalid JSON",
                             },
                             ensure_ascii=False,
-                        )
+                        ),
                     )
                     continue
 
                 if not isinstance(req, dict) or req.get("type") != "cmd":
                     continue
 
-                req_id = str(req.get("id") or "")
-                method = str(req.get("method") or "").strip()
-                params = req.get("params") if isinstance(req.get("params"), dict) else {}
-                handler = self._commands.get(method)
-                if handler is None:
-                    resp_obj = {
-                        "type": "resp",
-                        "protocol": IPC_PROTOCOL_VERSION,
-                        "id": req_id,
-                        "ok": False,
-                        "data": None,
-                        "error": f"Unknown command: {method}",
-                    }
-                else:
-                    try:
-                        data = await handler(params)
-                        resp_obj = {
-                            "type": "resp",
-                            "protocol": IPC_PROTOCOL_VERSION,
-                            "id": req_id,
-                            "ok": True,
-                            "data": sanitize_payload(data),
-                            "error": None,
-                        }
-                    except Exception as exc:
-                        resp_obj = {
-                            "type": "resp",
-                            "protocol": IPC_PROTOCOL_VERSION,
-                            "id": req_id,
-                            "ok": False,
-                            "data": None,
-                            "error": str(exc),
-                        }
-                await ws.send(json.dumps(resp_obj, ensure_ascii=False))
+                task = asyncio.create_task(_dispatch_cmd(req))
+                pending_tasks.add(task)
+                task.add_done_callback(pending_tasks.discard)
         finally:
+            for t in list(pending_tasks):
+                if not t.done():
+                    t.cancel()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
             self._clients.discard(ws)
+            self._client_locks.pop(ws, None)
 
     # -------------------------------------------------------------------------
     # Snapshot Facade
@@ -421,7 +450,7 @@ class LocalIpcServer:
                 "balance": dict(self._balance_cache),
                 "layers": {
                     "layer0_asr": f"{cfg.asr.model_size}/{cfg.asr.device}/{cfg.asr.compute_type}",
-                    "layer1_observer": "DXGI/GDI + UIA single-cache",
+                    "layer1_observer": "GDI BitBlt -> PrintWindow (0 MB) + UIA single-cache",
                     "layer2_cap_bg": f"{sched.bg_active_count}/{sched.max_bg_concurrency}" if sched else "0/4",
                     "layer2_history_turns": len(hist.turns) if hist else 0,
                     "layer3_seat_locked": bool(sched.is_seat_locked) if sched else False,
@@ -439,6 +468,9 @@ class LocalIpcServer:
     # -------------------------------------------------------------------------
 
     async def _cmd_get_snapshot(self, _params: dict[str, Any]) -> dict[str, Any]:
+        from deskpilot.main import _query_process_vram_mb
+
+        self._vram_mb = await asyncio.to_thread(_query_process_vram_mb)
         snap = self.build_snapshot()
         self.mirror.write_snapshot(snap)
         return snap
@@ -557,3 +589,48 @@ class LocalIpcServer:
             self._stop_event.set()
             return {"stopping": True}
         return {"stopping": False}
+
+
+def attach_diagnostic_mirror(
+    app: Any,
+    event_bus: RuntimeEventBus,
+    *,
+    logs_dir: Path | None = None,
+) -> Callable[[], None]:
+    """Attach standalone DiagnosticMirror (`logs/ui_state_snapshot.json` & `ui_events.jsonl`) without IPC."""
+    helper = LocalIpcServer(
+        app,
+        event_bus,
+        host="127.0.0.1",
+        port=0,
+        logs_dir=logs_dir,
+    )
+    helper.mirror.write_snapshot(helper.build_snapshot())
+
+    def _on_event(ev: RuntimeEvent) -> None:
+        p = ev.payload
+        if ev.kind == "service_state":
+            comp = str(p.get("component") or "daemon")
+            st = str(p.get("state") or "")
+            if comp == "daemon" and st:
+                helper._service_state = st
+            elif comp == "feishu_ws" and st:
+                helper._feishu_ws_state = st
+        elif ev.kind == "approval_pending":
+            helper._pending_approval = dict(p)
+        elif ev.kind == "feishu_in" and p.get("msg_type") == "card_action":
+            if helper._pending_approval and helper._pending_approval.get("task_id") == p.get("task_id"):
+                helper._pending_approval = None
+        helper.mirror.append_event(ev)
+        helper.mirror.write_snapshot(helper.build_snapshot())
+
+    unsub = event_bus.subscribe(_on_event)
+
+    def _detach() -> None:
+        try:
+            unsub()
+        except Exception:
+            pass
+        helper.mirror.write_snapshot(helper.build_snapshot())
+
+    return _detach

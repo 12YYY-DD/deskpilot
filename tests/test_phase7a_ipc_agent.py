@@ -355,10 +355,11 @@ async def test_gate5_ipc_server_and_mirrors() -> None:
                         if msg.get("type") == "resp" and msg.get("id") == req_id:
                             return msg
 
-                # (1) get_snapshot
+                # (1) get_snapshot (verifies live vram_mb refresh + updated layer1_observer wording)
                 r_snap = await _rpc("1", "get_snapshot")
                 assert r_snap["ok"] and r_snap["protocol"] == "v1"
                 assert r_snap["data"]["default_agent"] == "antigravity"
+                assert "GDI BitBlt -> PrintWindow (0 MB)" in r_snap["data"]["layers"]["layer1_observer"]
 
                 # (2) set_default_agent -> hot-switches app + persists to config.toml + broadcasts event!
                 r_ag = await _rpc("2", "set_default_agent", {"default_agent": "chatgpt_desktop"})
@@ -370,12 +371,37 @@ async def test_gate5_ipc_server_and_mirrors() -> None:
                 r_cmd = await _rpc("3", "send_command", {"text": "任务状态", "mirror_to_feishu": False})
                 assert r_cmd["ok"] and r_cmd["data"]["accepted"] is True
 
-                # (4) approve_card -> wakes real pending approval Future!
-                fut = app.gateway.register_approval_waiter("ipc-appr-1", action_summary="测试桌面审批")
-                r_ap = await _rpc("4", "approve_card", {"task_id": "ipc-appr-1", "action": "approve", "label": "确认"})
-                assert r_ap["ok"] and r_ap["data"]["resolved"] is True
-                dec = await asyncio.wait_for(fut, timeout=2.0)
-                assert dec.action == "approve" and dec.task_id == "ipc-appr-1"
+                # (4) Same-connection concurrent send_command (waiting on approval) + approve_card -> ZERO head-of-line deadlock!
+                orig_submit = app.submit_local_command
+                approval_gate_started = asyncio.Event()
+
+                async def _blocking_approval_cmd(text: str, *, mirror_to_feishu: bool = True) -> list[Any]:
+                    if text == "__WAIT_APPROVAL__":
+                        fut_c = app.gateway.register_approval_waiter("ipc-conc-appr", action_summary="同连接并发审批测试")
+                        approval_gate_started.set()
+                        dec_c = await asyncio.wait_for(fut_c, timeout=3.0)
+                        return [f"approved:{dec_c.action}"]
+                    return await orig_submit(text, mirror_to_feishu=mirror_to_feishu)
+
+                app.submit_local_command = _blocking_approval_cmd  # type: ignore[method-assign]
+                try:
+                    await ws.send(json.dumps({"type": "cmd", "id": "4a", "method": "send_command", "params": {"text": "__WAIT_APPROVAL__", "mirror_to_feishu": False}}))
+                    await asyncio.wait_for(approval_gate_started.wait(), timeout=2.0)
+                    # Send approve_card on the EXACT SAME WebSocket while 4a is still in-flight!
+                    await ws.send(json.dumps({"type": "cmd", "id": "4b", "method": "approve_card", "params": {"task_id": "ipc-conc-appr", "action": "approve", "label": "确认"}}))
+
+                    resps: dict[str, dict[str, Any]] = {}
+                    while len(resps) < 2:
+                        raw_m = await asyncio.wait_for(ws.recv(), timeout=3.0)
+                        m = json.loads(raw_m)
+                        if m.get("type") == "event":
+                            received_events.append(m)
+                        elif m.get("type") == "resp" and m.get("id") in ("4a", "4b"):
+                            resps[m["id"]] = m
+                    assert resps["4b"]["ok"] and resps["4b"]["data"]["resolved"] is True
+                    assert resps["4a"]["ok"] and resps["4a"]["data"]["accepted"] is True
+                finally:
+                    app.submit_local_command = orig_submit  # type: ignore[method-assign]
 
                 # Drain at least one broadcast event
                 for _ in range(5):

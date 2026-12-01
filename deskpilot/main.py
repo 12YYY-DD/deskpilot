@@ -840,6 +840,7 @@ class DeskPilotApp:
 
         active_stop = stop_event or asyncio.Event()
         ipc_server = None
+        detach_mirror = None
         if int(ipc_port) > 0:
             from deskpilot.ipc_server import LocalIpcServer
             from deskpilot.telemetry import RuntimeEventBus
@@ -859,6 +860,10 @@ class DeskPilotApp:
                 stop_event=active_stop,
             )
             await ipc_server.start()
+        elif self.event_bus is not None:
+            from deskpilot.ipc_server import attach_diagnostic_mirror
+
+            detach_mirror = attach_diagnostic_mirror(self, self.event_bus)
 
         if install_signal_handlers:
             def _request_stop(*_args: object) -> None:
@@ -879,6 +884,8 @@ class DeskPilotApp:
         finally:
             if ipc_server is not None:
                 await ipc_server.stop()
+            if detach_mirror is not None:
+                detach_mirror()
             self.gateway.stop()
             self.core.shutdown()
             if eb is not None:
