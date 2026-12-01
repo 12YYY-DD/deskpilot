@@ -1,0 +1,14 @@
+<RCC>
+  <qresource prefix="/">
+    <file>styles/light_glass.qss</file>
+    <file>assets/logo.svg</file>
+    <file>assets/feishu.svg</file>
+    <file>assets/antigravity.svg</file>
+    <file>assets/chatgpt.svg</file>
+    <file>assets/balance.svg</file>
+    <file>assets/tray.svg</file>
+    <file>assets/send.svg</file>
+    <file>assets/screenshot.svg</file>
+    <file>assets/reset.svg</file>
+  </qresource>
+</RCC>

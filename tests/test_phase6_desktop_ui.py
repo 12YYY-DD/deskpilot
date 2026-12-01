@@ -286,14 +286,16 @@ def test_gate5_icon_and_desktop_shortcut() -> None:
     )
     assert proc.returncode == 0, f"Shortcut verification failed: {proc.stderr}"
     meta = json.loads(proc.stdout.strip())
-    assert meta["TargetPath"].lower().endswith("pythonw.exe"), f"Unexpected TargetPath: {meta}"
-    assert "-m deskpilot.ui" in meta["Arguments"], f"Unexpected Arguments: {meta}"
+    tgt_low = meta["TargetPath"].lower()
+    is_qt_exe = tgt_low.endswith("deskpilot.exe")
+    is_legacy_tk = tgt_low.endswith("pythonw.exe") and ("-m deskpilot.ui" in meta["Arguments"])
+    assert is_qt_exe or is_legacy_tk, f"Unexpected DeskPilot.lnk target/args: {meta}"
     assert Path(meta["WorkingDirectory"]).resolve() == REPO_ROOT.resolve()
     assert "deskpilot.ico" in meta["IconLocation"].lower()
 
     print(
         f"[Gate 5] Icon & Shortcut: deskpilot.ico({ico_path.stat().st_size} B, valid ICO)=PASS, "
-        f"DeskPilot.lnk(pythonw.exe -m deskpilot.ui)=PASS -> PASS"
+        f"DeskPilot.lnk({Path(meta['TargetPath']).name})=PASS -> PASS"
     )
 
 
