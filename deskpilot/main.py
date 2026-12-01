@@ -47,6 +47,42 @@ _REPO_TARGET_PHRASES: tuple[str, ...] = (
 )
 
 
+_CANCEL_PENDING_EXACT: frozenset[str] = frozenset(
+    {"取消", "算了", "别发了", "不用发了", "不发了", "停止", "中止", "中止任务", "取消任务"}
+)
+
+_MEDIA_REF_CUES: tuple[str, ...] = (
+    "刚才",
+    "刚刚",
+    "上一轮",
+    "那张",
+    "那个",
+    "下的图",
+    "下载的",
+    "再发",
+    "重发",
+    "截图",
+    "图片",
+    "把汉字删了",
+    "只发图",
+    "删掉文字",
+    "去掉文字",
+)
+
+_IM_CONTROL_ONLY_PHRASES: tuple[str, ...] = (
+    "把汉字删了",
+    "把文字删了",
+    "删掉文字",
+    "去掉文字",
+    "只发图",
+    "只发图片",
+    "现在再发一次",
+    "再发一次",
+    "重发一次",
+    "重新发",
+)
+
+
 def _should_target_deskpilot_repo(text: str) -> bool:
     low = (text or "").lower()
     return any(k in low for k in _REPO_TARGET_PHRASES)
@@ -308,6 +344,19 @@ class DeskPilotApp:
             if not command_text:
                 return
 
+            # Live Steering: pure cancellation stops any pending approvals immediately
+            clean_cmd = command_text.strip(" 。！!？?，,")
+            if clean_cmd in _CANCEL_PENDING_EXACT:
+                cleared = self.gateway.cancel_pending_approvals("cancelled_by_owner")
+                reply_txt = (
+                    f"⏹️ 已取消当前待确认任务（共 {len(cleared)} 项）。"
+                    if cleared
+                    else "⏹️ 当前没有待确认任务。"
+                )
+                if owner_id:
+                    await self.gateway.send_text_async(owner_id, reply_txt)
+                return
+
             # If a Phase 4 blackboard job is awaiting owner revision feedback, route voice/text directly
             if self._try_route_revision_feedback(owner_id, command_text):
                 await self.gateway.send_text_async(owner_id, "📝 已收到修改意见，正在写入黑板并驱动新一轮 Antigravity 打磨…")
@@ -315,6 +364,24 @@ class DeskPilotApp:
 
             hist_obj = getattr(self, "history", None)
             recent_hist = hist_obj.format_history() if hist_obj is not None else ""
+
+            # Live Steering / Supersede: non-fast command while approval is pending supersedes it!
+            if (
+                self.splitter.try_fast_split(command_text) is None
+                and getattr(self.gateway, "pending_approval_count", 0) > 0
+            ):
+                superseded_list = self.gateway.cancel_pending_approvals("superseded")
+                if superseded_list:
+                    sup_lines = [
+                        f"- 已撤回待确认任务 {item['task_id']}：{item['summary'][:160]}"
+                        for item in superseded_list
+                    ]
+                    sup_note = (
+                        "【刚刚撤回改单的待确认任务（用户当前指令是对该任务的修改或替代）】\n"
+                        + "\n".join(sup_lines)
+                    )
+                    recent_hist = f"{recent_hist}\n\n{sup_note}".strip() if recent_hist else sup_note
+
             if recent_hist:
                 subtasks = await self.splitter.split(
                     command_text, image_bytes=image_bytes, recent_history=recent_hist
@@ -364,6 +431,24 @@ class DeskPilotApp:
             )
         )
 
+        clean_cmd = command_text.strip(" 。！!？?，,")
+        if clean_cmd in _CANCEL_PENDING_EXACT:
+            cleared = self.gateway.cancel_pending_approvals("cancelled_by_owner")
+            reply_txt = (
+                f"⏹️ 已取消当前待确认任务（共 {len(cleared)} 项）。"
+                if cleared
+                else "⏹️ 当前没有待确认任务。"
+            )
+            if can_send_feishu:
+                try:
+                    await self.gateway.send_text_async(owner_id, reply_txt)
+                except Exception:
+                    if eb is not None:
+                        eb.emit("feishu_out", msg_type="text", text=reply_txt, source="desktop_ui")
+            elif eb is not None:
+                eb.emit("feishu_out", msg_type="text", text=reply_txt, source="desktop_ui")
+            return ["cancelled_pending"]
+
         if self._try_route_revision_feedback(owner_id or "local_desktop_owner", command_text):
             note = "📝 已收到修改意见，正在写入黑板并驱动新一轮 Antigravity 打磨…"
             if can_send_feishu:
@@ -378,6 +463,22 @@ class DeskPilotApp:
 
         hist_obj = getattr(self, "history", None)
         recent_hist = hist_obj.format_history() if hist_obj is not None else ""
+        if (
+            self.splitter.try_fast_split(command_text) is None
+            and getattr(self.gateway, "pending_approval_count", 0) > 0
+        ):
+            superseded_list = self.gateway.cancel_pending_approvals("superseded")
+            if superseded_list:
+                sup_lines = [
+                    f"- 已撤回待确认任务 {item['task_id']}：{item['summary'][:160]}"
+                    for item in superseded_list
+                ]
+                sup_note = (
+                    "【刚刚撤回改单的待确认任务（用户当前指令是对该任务的修改或替代）】\n"
+                    + "\n".join(sup_lines)
+                )
+                recent_hist = f"{recent_hist}\n\n{sup_note}".strip() if recent_hist else sup_note
+
         if recent_hist:
             subtasks = await self.splitter.split(command_text, recent_history=recent_hist)
         else:
@@ -426,12 +527,27 @@ class DeskPilotApp:
         hist_ref_files: list[Path] = []
         if not upstream_files and hist_obj is not None:
             ref_low = (spec.raw_text or spec.summary or "").lower()
-            if any(k in ref_low for k in ("刚才", "刚刚", "上一轮", "那张", "那个", "下的图", "下载的")):
+            if any(k in ref_low for k in _MEDIA_REF_CUES):
                 hist_ref_files = hist_obj.latest_files()
                 upstream_files = list(hist_ref_files)
 
         if spec.intent == "screenshot":
-            cap = await asyncio.to_thread(self.core.capture_screen, 0, None, "jpeg", 82)
+            target_hwnd = 0
+            target_hint = (spec.target or str(spec.params.get("target") or "")).strip()
+            if target_hint:
+                try:
+                    from deskpilot.stage_runner import resolve_target_hwnd
+
+                    target_hwnd = await asyncio.to_thread(
+                        resolve_target_hwnd,
+                        self.core,
+                        target_hint,
+                        exclude_titles=(),
+                        exclude_processes=(),
+                    )
+                except Exception:
+                    target_hwnd = 0
+            cap = await asyncio.to_thread(self.core.capture_screen, target_hwnd, None, "jpeg", 82)
             saved_path: Path | None = None
             try:
                 cap_dir = self.config.paths.resolved_captures_dir()
@@ -449,7 +565,7 @@ class DeskPilotApp:
                 intent=spec.intent,
                 summary=spec.summary,
                 ok=True,
-                output_note=f"已截取桌面画面（{saved_path or '内存'}）",
+                output_note=f"已截取{'窗口「' + target_hint + '」' if target_hwnd else '桌面画面'}（{saved_path or '内存'}）",
                 screenshot_path=saved_path,
                 image_bytes=cap.data,
             )
@@ -506,7 +622,7 @@ class DeskPilotApp:
                 extracted_texts=res.extracted_texts,
                 files=res.files,
             )
-            if owner_id:
+            if owner_id and res.status != "superseded":
                 icon = "⚙️" if res.ok else "⚠️"
                 await self.gateway.send_text_async(owner_id, f"{icon} [系统] {res.detail}")
             return res
@@ -581,15 +697,6 @@ class DeskPilotApp:
             if not recipient:
                 recipient = raw_rec
 
-            msg_text = str(
-                spec.params.get("text")
-                or spec.params.get("content")
-                or spec.params.get("message")
-                or ""
-            ).strip()
-            if not msg_text:
-                msg_text = raw_body or str(spec.params.get("instruction") or spec.raw_text).strip()
-
             if not recipient:
                 reason = f"未明确识别「{app_name}」收件人，请补充联系人姓名后重试。"
                 if owner_id:
@@ -606,6 +713,26 @@ class DeskPilotApp:
             attach_img = spec.image_bytes or (
                 tracker.context_pool.latest_image_bytes() if (spec.depends_on_prev and not attach_files) else None
             )
+
+            # Strict Control / Payload separation: NEVER leak control instructions ("把汉字删了/再发一次") as chat body!
+            has_explicit_text_key = any(k in spec.params for k in ("text", "content", "message"))
+            param_text = str(
+                spec.params.get("text")
+                or spec.params.get("content")
+                or spec.params.get("message")
+                or ""
+            ).strip()
+            if has_explicit_text_key:
+                msg_text = param_text
+            elif attach_files or attach_img:
+                cand_body = raw_body.strip() if raw_rec else ""
+                if cand_body and not any(ctrl in cand_body for ctrl in _IM_CONTROL_ONLY_PHRASES):
+                    msg_text = cand_body
+                else:
+                    msg_text = ""
+            else:
+                msg_text = raw_body or str(spec.params.get("instruction") or spec.raw_text).strip()
+
             res = await self.im_messenger.send_message(
                 spec.task_id,
                 app_name=app_name,
@@ -625,7 +752,7 @@ class DeskPilotApp:
                 output_note=res.reason,
                 files=attach_files,
             )
-            if owner_id:
+            if owner_id and res.status != "superseded":
                 if not res.ok:
                     await self.gateway.send_text_async(
                         owner_id, f"⚠️ {res.app_name}消息未发出：{res.reason}"
@@ -806,7 +933,7 @@ class DeskPilotApp:
             output_note=res.reason,
             extracted_texts=res.extracted_texts,
         )
-        if owner_id:
+        if owner_id and res.status != "superseded":
             await self.gateway.send_text_async(
                 owner_id,
                 f"🖥️ 桌面任务「{spec.summary}」结束（状态={res.status}，步数={res.steps_taken}）：{res.reason}",

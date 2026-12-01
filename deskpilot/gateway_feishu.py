@@ -701,11 +701,39 @@ class FeishuGateway:
             pending = self._pending_approvals.pop(task_id, None)
         if pending is not None and not pending.future.done() and not pending.loop.is_closed():
             pending.loop.call_soon_threadsafe(pending.future.cancel)
+        self._emit("approval_cleared", task_id=task_id, reason="cancelled")
+
+    def cancel_pending_approvals(self, reason: str = "superseded") -> list[dict[str, str]]:
+        """Immediately wake and clear all pending approvals with action=reason, returning summaries."""
+        cleared: list[dict[str, str]] = []
+        to_wake: list[tuple[str, _PendingApproval]] = []
+        with self._pending_lock:
+            for tid, pending in list(self._pending_approvals.items()):
+                if pending.handled:
+                    continue
+                pending.handled = True
+                cleared.append({"task_id": tid, "summary": pending.action_summary})
+                to_wake.append((tid, pending))
+
+        now_ms = int(time.time() * 1000)
+        for tid, pending in to_wake:
+            dec = ApprovalDecision(
+                task_id=tid,
+                action=reason,
+                label=reason,
+                operator_open_id=self.config.feishu.owner_open_id or "system",
+                value={"task_id": tid, "action": reason, "label": reason},
+                timestamp_ms=now_ms,
+            )
+            if not pending.loop.is_closed():
+                pending.loop.call_soon_threadsafe(_resolve_future_if_pending, pending.future, dec)
+            self._emit("approval_cleared", task_id=tid, reason=reason)
+        return cleared
 
     @property
     def pending_approval_count(self) -> int:
         with self._pending_lock:
-            return len(self._pending_approvals)
+            return sum(1 for p in self._pending_approvals.values() if not p.handled)
 
     async def wait_for_approval(
         self,
@@ -723,6 +751,7 @@ class FeishuGateway:
                 cur = self._pending_approvals.get(task_id)
                 if cur is pending:
                     self._pending_approvals.pop(task_id, None)
+            self._emit("approval_cleared", task_id=task_id, reason="finished")
 
     # --- Media Resource Download & Outbound API ---
 

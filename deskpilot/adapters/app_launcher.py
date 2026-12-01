@@ -693,13 +693,27 @@ class AppLauncher:
             allow_minimized=True,
         )
         if existing_win is not None:
+            from deskpilot.guardrails import detect_human_handoff_gate, find_passwordless_entry_button
+
             wait_ms = 180 if existing_win.minimized else 80
+            clicked_entry = False
             async with self.scheduler.acquire_desktop_seat(
                 task_id,
                 expected_hwnd=existing_win.hwnd,
                 wait_settled_ms=wait_ms,
-            ):
-                pass
+            ) as seat:
+                snap = seat.snapshot
+                if snap is not None and detect_human_handoff_gate(
+                    window_title=snap.window_title, elements=snap.elements
+                ) is None:
+                    entry_btn = find_passwordless_entry_button(
+                        snap.elements, window_title=snap.window_title
+                    )
+                    if entry_btn is not None:
+                        await asyncio.to_thread(self.core.click, *entry_btn.center)
+                        clicked_entry = True
+            if clicked_entry:
+                await asyncio.sleep(0.45)
             elapsed = time.perf_counter() - t0
             sent = False
             if notify_feishu and self.gateway is not None:

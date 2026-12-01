@@ -38,6 +38,7 @@ from deskpilot.guardrails import (
     capture_red_box_preview,
     detect_human_handoff_gate,
     evaluate_action,
+    find_passwordless_entry_button,
     verify_before_commit_async,
 )
 from deskpilot.llm_deepseek import DeepSeekClient
@@ -99,6 +100,8 @@ async def run_approved_shell(
         decision = await gateway.wait_for_approval(approval_id, timeout_seconds=approval_timeout_s)
     except asyncio.TimeoutError:
         return None, "高危 Shell 审批超时，已中止执行。"
+    if decision.task_id == approval_id and decision.action.lower() == "superseded":
+        return None, "__SUPERSEDED__"
     if decision.task_id != approval_id or decision.action.lower() not in ("approve", "confirm", "submit", "ok"):
         return None, "未收到本次高危 Shell 的有效批准，已中止执行。"
 
@@ -631,6 +634,7 @@ class StageRunner:
         prev_raw_jpeg = b""
         prev_uia_sig: tuple[tuple[str, str, str], ...] | None = None
         prev_executed_input = False
+        passwordless_clicked = False
 
         for step_idx in range(1, limit + 1):
             # -----------------------------------------------------------------
@@ -659,7 +663,20 @@ class StageRunner:
                 surface_hwnd = snap.hwnd or active_hwnd
                 last_title = snap.window_title
                 handoff = detect_human_handoff_gate(window_title=snap.window_title, elements=snap.elements)
-            # <<< DesktopSeatLock RELEASED before handoff alert or LLM call! >>>
+                entry_btn = (
+                    find_passwordless_entry_button(snap.elements, window_title=snap.window_title)
+                    if (handoff is None and not passwordless_clicked)
+                    else None
+                )
+                if entry_btn is not None:
+                    await asyncio.to_thread(self.core.click, *entry_btn.center)
+                    clicks_executed += 1
+                    passwordless_clicked = True
+            # <<< DesktopSeatLock RELEASED before handoff alert, settle sleep, or LLM call! >>>
+
+            if entry_btn is not None:
+                await asyncio.sleep(0.45)
+                continue
 
             if handoff is not None:
                 resumed, preview = await self._notify_human_handoff(
@@ -865,10 +882,12 @@ class StageRunner:
                         receive_id=receive_id, approval_timeout_s=shell_approval_timeout_s,
                     )
                     if execution is None:
+                        st_code = "superseded" if reason == "__SUPERSEDED__" else "cancelled"
+                        st_msg = "已被新指令替代，旧高危命令审批已静默撤回。" if st_code == "superseded" else reason
                         return StageResult(
-                            ok=False, status="cancelled", steps_taken=step_idx,
+                            ok=False, status=st_code, steps_taken=step_idx,
                             clicks_executed=clicks_executed, window_title=snap.window_title,
-                            resolved_hwnd=active_hwnd, reason=reason,
+                            resolved_hwnd=active_hwnd, reason=st_msg,
                         )
                     rc, sh_out, sh_err = execution
                     local_history.append(
@@ -903,6 +922,16 @@ class StageRunner:
                     receive_id=receive_id,
                 )
                 dec = await self.gateway.wait_for_approval(appr_id)
+                if dec.action.lower() == "superseded":
+                    return StageResult(
+                        ok=False,
+                        status="superseded",
+                        steps_taken=step_idx,
+                        clicks_executed=clicks_executed,
+                        window_title=snap.window_title,
+                        resolved_hwnd=active_hwnd,
+                        reason="已被新指令替代，旧红灯动作已静默撤回。",
+                    )
                 if dec.action.lower() not in ("approve", "confirm", "submit", "ok"):
                     return StageResult(
                         ok=False,
@@ -1015,6 +1044,19 @@ class StageRunner:
                     await asyncio.to_thread(self.core.drag, dx1, dy1, dx2, dy2, dsteps)
                     clicks_executed += 1
                     executed_click_or_key = True
+                elif atype == "clear_input":
+                    pt = _resolve_action_xy(action, target_el, snap.rect)
+                    if pt is not None:
+                        await asyncio.to_thread(self.core.click, *pt)
+                        clicks_executed += 1
+                    try:
+                        await asyncio.to_thread(self.core.hotkey, ["ctrl", "a"], False)
+                        await asyncio.sleep(0.02)
+                        await asyncio.to_thread(self.core.key, "backspace", False)
+                        await asyncio.sleep(0.02)
+                    except Exception:
+                        pass
+                    executed_click_or_key = True
                 elif atype == "paste_text":
                     pt = _resolve_action_xy(action, target_el, snap.rect)
                     if pt is not None:
@@ -1022,19 +1064,27 @@ class StageRunner:
                         clicks_executed += 1
                         executed_click_or_key = True
                     txt = str(action.get("text", "") or "")
-                    if txt:
-                        should_replace = bool(action.get("replace", False)) or (
-                            target_el is not None
+                    should_replace = (
+                        bool(action.get("replace", False))
+                        or str(action.get("write_mode", "") or "").strip().lower() == "replace"
+                        or (
+                            bool(txt)
+                            and target_el is not None
                             and target_el.role in ("Edit", "ComboBox")
                             and bool(target_el.value)
                             and bool(re.match(r"^[A-Za-z]:\\", txt))
                         )
-                        if should_replace:
-                            try:
-                                await asyncio.to_thread(self.core.hotkey, ["ctrl", "a"], False)
-                                await asyncio.sleep(0.02)
-                            except Exception:
-                                pass
+                    )
+                    if should_replace:
+                        try:
+                            await asyncio.to_thread(self.core.hotkey, ["ctrl", "a"], False)
+                            await asyncio.sleep(0.02)
+                            await asyncio.to_thread(self.core.key, "backspace", False)
+                            await asyncio.sleep(0.02)
+                        except Exception:
+                            pass
+                        executed_click_or_key = True
+                    if txt:
                         await asyncio.to_thread(self.core.paste_text_atomic, txt, True)
                         executed_click_or_key = True
                 elif atype == "paste_files":

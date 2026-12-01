@@ -40,6 +40,7 @@ from deskpilot.guardrails import (
     capture_red_box_preview,
     detect_human_handoff_gate,
     evaluate_action,
+    find_passwordless_entry_button,
     verify_before_commit_async,
 )
 from deskpilot.scheduler import ResourceLockScheduler
@@ -446,6 +447,7 @@ class IMMessenger:
         target_hwnd: int = 0,
         approval_timeout_s: float = 300.0,
         receive_id: str | None = None,
+        clear_existing_draft: bool = True,
     ) -> IMSendResult:
         profile = resolve_im_profile(app_name)
         display_app = app_name or profile.canonical_name
@@ -504,7 +506,7 @@ class IMMessenger:
                     reason="无法抓取目标 IM 窗口 UIA 快照。",
                 )
 
-            # 1. Compliance / Login-expired / New-account-login / CAPTCHA gate check
+            # 1. Compliance / Login-expired / Credential-input / CAPTCHA gate check
             handoff = detect_human_handoff_gate(window_title=snap.window_title, elements=snap.elements)
             if handoff is not None:
                 cap = await asyncio.to_thread(self.core.capture_screen, hwnd, None, "jpeg", 80)
@@ -520,6 +522,31 @@ class IMMessenger:
                     window_title=snap.window_title,
                     reason=handoff.reason,
                 )
+
+            # 1b. General passwordless one-click entry (e.g. "进入微信" / "快速登录" with zero password/QR/CAPTCHA)
+            entry_btn = find_passwordless_entry_button(snap.elements, window_title=snap.window_title)
+            if entry_btn is not None:
+                logger.info("[IMMessenger] Clicking passwordless entry button '%s'", entry_btn.name)
+                await asyncio.to_thread(self.core.click, *entry_btn.center)
+                await asyncio.sleep(0.45)
+                snap = await asyncio.to_thread(self.core.uia_snapshot, hwnd, 80)
+                handoff_after_entry = detect_human_handoff_gate(
+                    window_title=snap.window_title, elements=snap.elements
+                )
+                if handoff_after_entry is not None:
+                    cap = await asyncio.to_thread(self.core.capture_screen, hwnd, None, "jpeg", 80)
+                    if owner_id:
+                        await self.gateway.send_text_async(owner_id, f"⏸️ {handoff_after_entry.reason}")
+                        await self.gateway.send_image_bytes_async(owner_id, cap.data)
+                    return IMSendResult(
+                        ok=False,
+                        status="human_handoff",
+                        recipient=recipient,
+                        app_name=display_app,
+                        target_hwnd=hwnd,
+                        window_title=snap.window_title,
+                        reason=handoff_after_entry.reason,
+                    )
 
             # Real desktop IM windows (target_hwnd == 0) or self-drawn zero-UIA targets use
             # the universal UIA-first + profile hotkey/red-box fallback pipeline;
@@ -599,6 +626,14 @@ class IMMessenger:
                     ix, iy = _compute_safe_input_xy(snap.rect)
                 await asyncio.to_thread(self.core.click, ix, iy)
                 await asyncio.sleep(0.08)
+                if clear_existing_draft:
+                    try:
+                        await self._send_keys(["ctrl", "a"])
+                        await asyncio.sleep(0.02)
+                        await self._send_keys(["backspace"])
+                        await asyncio.sleep(0.02)
+                    except Exception:
+                        pass
                 if text:
                     await asyncio.to_thread(self.core.paste_text_atomic, text, True)
                 if image_bytes:
@@ -716,6 +751,14 @@ class IMMessenger:
 
                 ix, iy = input_box.center
                 await asyncio.to_thread(self.core.click, ix, iy)
+                if clear_existing_draft:
+                    try:
+                        await self._send_keys(["ctrl", "a"])
+                        await asyncio.sleep(0.02)
+                        await self._send_keys(["backspace"])
+                        await asyncio.sleep(0.02)
+                    except Exception:
+                        pass
                 if text:
                     await asyncio.to_thread(self.core.paste_text_atomic, text, True)
                 if image_bytes:
@@ -789,6 +832,18 @@ class IMMessenger:
                 target_hwnd=hwnd,
                 window_title=original_title,
                 reason="红灯审批超时未确认，已保留草稿未发送。",
+                approval_msg_id=msg_id,
+            )
+
+        if decision.action.lower() == "superseded":
+            return IMSendResult(
+                ok=False,
+                status="superseded",
+                recipient=recipient,
+                app_name=display_app,
+                target_hwnd=hwnd,
+                window_title=original_title,
+                reason="已被新指令替代，旧待确认任务已静默撤回。",
                 approval_msg_id=msg_id,
             )
 

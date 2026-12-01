@@ -62,8 +62,9 @@ HUMAN_HANDOFF_KEYWORDS: tuple[str, ...] = (
     "重新登录",
     "登录新账号",
     "切换账号",
-    "进入微信",
-    "登录微信",
+    "请在手机上确认",
+    "手机确认登录",
+    "请在手机微信上确认",
     "安全验证",
     "滑块验证",
     "拖动滑块",
@@ -79,6 +80,30 @@ HUMAN_HANDOFF_KEYWORDS: tuple[str, ...] = (
     "限时测验",
     "防作弊",
     "人脸核验",
+)
+
+# Credential input Edit markers -> always hard-stop HUMAN_HANDOFF_GATE (0 clicks)
+CREDENTIAL_EDIT_KEYWORDS: tuple[str, ...] = (
+    "密码",
+    "password",
+    "验证码",
+    "captcha",
+    "图形码",
+    "短信验证码",
+    "动态码",
+)
+
+# Passwordless one-click entry buttons (allowed ONLY when detect_human_handoff_gate is None)
+PASSWORDLESS_ENTRY_KEYWORDS: tuple[str, ...] = (
+    "进入微信",
+    "登录微信",
+    "快速登录",
+    "一键登录",
+    "进入qq",
+    "立即进入",
+    "继续登录",
+    "一键进入",
+    "continue as",
 )
 
 # Red-light Chinese substrings (matched directly)
@@ -157,6 +182,43 @@ def detect_human_handoff_gate(
                     matched_rule="compliance_handoff_gate",
                     matched_keyword=kw,
                 )
+
+    # Credential Edit control check (password / verification code input box -> 0 clicks!)
+    for el in elements:
+        if not el.enabled or el.role != "Edit":
+            continue
+        combined = f"{el.name} {el.value}".lower()
+        for ckw in CREDENTIAL_EDIT_KEYWORDS:
+            if ckw in combined:
+                return GuardrailVerdict(
+                    level=RiskLevel.HUMAN_HANDOFF_GATE,
+                    reason=(
+                        f"检测到凭据输入控件（Edit 命中「{ckw}」）。"
+                        "依据 DeskPilot 安全红线，已立即停止全部自动点击并截图推送飞书交由人工处理。"
+                    ),
+                    matched_rule="credential_input_handoff_gate",
+                    matched_keyword=ckw,
+                    target_element=el,
+                )
+    return None
+
+
+def find_passwordless_entry_button(
+    elements: Sequence[UIElement],
+    *,
+    window_title: str = "",
+) -> UIElement | None:
+    """Return a clickable passwordless one-click entry button ONLY when no handoff gate is present."""
+    if detect_human_handoff_gate(window_title=window_title, elements=elements) is not None:
+        return None
+    for el in elements:
+        if not el.enabled or el.role not in ("Button", "Hyperlink", "Text"):
+            continue
+        low = (el.name or "").strip().lower()
+        if not low:
+            continue
+        if any(kw in low for kw in PASSWORDLESS_ENTRY_KEYWORDS):
+            return el
     return None
 
 
@@ -212,6 +274,7 @@ def evaluate_action(
         "paste_text",
         "paste_image",
         "paste_files",
+        "clear_input",
         "set_volume",
         "scroll",
         "wait",
