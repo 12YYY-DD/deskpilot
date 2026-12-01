@@ -238,6 +238,12 @@ void AppController::onEventReceived(qint64 seq, const QString& kind, const QStri
     if (kind == QLatin1String("approval_pending")) {
         m_snapshot.pendingApproval = ApprovalCardItem::fromJson(payload);
         emit snapshotUpdated(m_snapshot);
+    } else if (kind == QLatin1String("approval_cleared")) {
+        const QString tid = payload.value(QLatin1String("task_id")).toString();
+        if (tid.isEmpty() || m_snapshot.pendingApproval.taskId == tid) {
+            m_snapshot.pendingApproval = ApprovalCardItem{};
+            emit snapshotUpdated(m_snapshot);
+        }
     } else if (kind == QLatin1String("feishu_in") && payload.value(QLatin1String("msg_type")).toString() == QLatin1String("card_action")) {
         if (m_snapshot.pendingApproval.taskId == payload.value(QLatin1String("task_id")).toString()) {
             m_snapshot.pendingApproval = ApprovalCardItem{};

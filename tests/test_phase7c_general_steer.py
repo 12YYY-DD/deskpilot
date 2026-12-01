@@ -118,20 +118,29 @@ class _MockFeishuAPI:
 # =============================================================================
 
 async def test_gate1_passwordless_vs_credential_handoff() -> None:
-    # 1a. Passwordless buttons allowed when no credential/QR/CAPTCHA present
+    # 1a. Passwordless buttons allowed when no credential/QR/CAPTCHA present (including coexisting secondary "切换账号")
     els_wx = [UIElement(1, "Button", "进入微信", "", (200, 300, 340, 344), enabled=True)]
     els_qq = [UIElement(2, "Button", "快速登录", "", (200, 300, 340, 344), enabled=True)]
+    els_wx_real = [
+        UIElement(1, "Button", "进入微信", "", (200, 300, 340, 344), enabled=True),
+        UIElement(2, "Button", "切换账号", "", (200, 360, 340, 390), enabled=True),
+        UIElement(3, "Button", "仅传输文件", "", (200, 400, 340, 430), enabled=True),
+    ]
     assert detect_human_handoff_gate("微信", els_wx) is None
     assert find_passwordless_entry_button(els_wx, window_title="微信") is els_wx[0]
     assert detect_human_handoff_gate("QQ", els_qq) is None
     assert find_passwordless_entry_button(els_qq, window_title="QQ") is els_qq[0]
+    assert detect_human_handoff_gate("微信", els_wx_real) is None
+    assert find_passwordless_entry_button(els_wx_real, window_title="微信") is els_wx_real[0]
 
-    # 1b. Credential Edit("密码") / "请在手机上确认" / QR / CAPTCHA -> 100% HUMAN_HANDOFF_GATE
+    # 1b. Credential Edit("密码") / "请在手机上确认" / QR / CAPTCHA / standalone "切换账号" -> 100% HUMAN_HANDOFF_GATE
     blocked_cases = [
         ("登录", [UIElement(1, "Edit", "密码", "", (100, 100, 300, 130)), UIElement(2, "Button", "快速登录", "", (100, 150, 220, 185))]),
         ("微信", [UIElement(1, "Text", "请在手机上确认", "", (100, 100, 300, 130))]),
         ("微信", [UIElement(1, "Text", "扫码登录", "", (100, 100, 300, 130))]),
         ("安全验证", [UIElement(1, "Edit", "图形验证码", "", (100, 100, 300, 130))]),
+        ("微信", [UIElement(1, "Button", "登录新账号", "", (200, 300, 340, 344), enabled=True)]),
+        ("微信", [UIElement(1, "Button", "切换账号", "", (200, 300, 340, 344), enabled=True)]),
     ]
     for title, els in blocked_cases:
         v = detect_human_handoff_gate(title, els)

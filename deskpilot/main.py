@@ -363,15 +363,16 @@ class DeskPilotApp:
                 return
 
             hist_obj = getattr(self, "history", None)
-            recent_hist = hist_obj.format_history() if hist_obj is not None else ""
+            sup_note = ""
 
-            # Live Steering / Supersede: non-fast command while approval is pending supersedes it!
+            # Live Steering / Supersede: cancel pending approvals FIRST so superseded batch finishes add_turn()
             if (
                 self.splitter.try_fast_split(command_text) is None
                 and getattr(self.gateway, "pending_approval_count", 0) > 0
             ):
                 superseded_list = self.gateway.cancel_pending_approvals("superseded")
                 if superseded_list:
+                    await asyncio.sleep(0.05)
                     sup_lines = [
                         f"- 已撤回待确认任务 {item['task_id']}：{item['summary'][:160]}"
                         for item in superseded_list
@@ -380,7 +381,10 @@ class DeskPilotApp:
                         "【刚刚撤回改单的待确认任务（用户当前指令是对该任务的修改或替代）】\n"
                         + "\n".join(sup_lines)
                     )
-                    recent_hist = f"{recent_hist}\n\n{sup_note}".strip() if recent_hist else sup_note
+
+            recent_hist = hist_obj.format_history() if hist_obj is not None else ""
+            if sup_note:
+                recent_hist = f"{recent_hist}\n\n{sup_note}".strip() if recent_hist else sup_note
 
             if recent_hist:
                 subtasks = await self.splitter.split(
@@ -462,13 +466,14 @@ class DeskPilotApp:
             return ["revision_routed"]
 
         hist_obj = getattr(self, "history", None)
-        recent_hist = hist_obj.format_history() if hist_obj is not None else ""
+        sup_note = ""
         if (
             self.splitter.try_fast_split(command_text) is None
             and getattr(self.gateway, "pending_approval_count", 0) > 0
         ):
             superseded_list = self.gateway.cancel_pending_approvals("superseded")
             if superseded_list:
+                await asyncio.sleep(0.05)
                 sup_lines = [
                     f"- 已撤回待确认任务 {item['task_id']}：{item['summary'][:160]}"
                     for item in superseded_list
@@ -477,7 +482,10 @@ class DeskPilotApp:
                     "【刚刚撤回改单的待确认任务（用户当前指令是对该任务的修改或替代）】\n"
                     + "\n".join(sup_lines)
                 )
-                recent_hist = f"{recent_hist}\n\n{sup_note}".strip() if recent_hist else sup_note
+
+        recent_hist = hist_obj.format_history() if hist_obj is not None else ""
+        if sup_note:
+            recent_hist = f"{recent_hist}\n\n{sup_note}".strip() if recent_hist else sup_note
 
         if recent_hist:
             subtasks = await self.splitter.split(command_text, recent_history=recent_hist)
@@ -726,7 +734,15 @@ class DeskPilotApp:
                 msg_text = param_text
             elif attach_files or attach_img:
                 cand_body = raw_body.strip() if raw_rec else ""
-                if cand_body and not any(ctrl in cand_body for ctrl in _IM_CONTROL_ONLY_PHRASES):
+                has_quoted_payload = any(q in cand_body for q in ('"', "'", "「", "」", "“", "”"))
+                is_edit_control = (not has_quoted_payload) and any(
+                    k in cand_body for k in ("删", "清空", "去掉", "只发", "再发", "重发")
+                )
+                if (
+                    cand_body
+                    and not is_edit_control
+                    and not any(ctrl in cand_body for ctrl in _IM_CONTROL_ONLY_PHRASES)
+                ):
                     msg_text = cand_body
                 else:
                     msg_text = ""

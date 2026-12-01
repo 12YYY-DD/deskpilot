@@ -657,6 +657,40 @@ class AppLauncher:
                         return w
         return None
 
+    async def _try_click_passwordless_entry(
+        self,
+        task_id: str,
+        hwnd: int,
+        *,
+        wait_settled_ms: int = 0,
+    ) -> bool:
+        """Short-slice DesktopSeatLock: click one-click passwordless entry button at most once if safe."""
+        from deskpilot.guardrails import detect_human_handoff_gate, find_passwordless_entry_button
+
+        clicked = False
+        async with self.scheduler.acquire_desktop_seat(
+            task_id,
+            expected_hwnd=hwnd,
+            wait_settled_ms=wait_settled_ms,
+        ) as seat:
+            snap = seat.snapshot
+            if (
+                snap is not None
+                and detect_human_handoff_gate(
+                    window_title=snap.window_title, elements=snap.elements
+                )
+                is None
+            ):
+                entry_btn = find_passwordless_entry_button(
+                    snap.elements, window_title=snap.window_title
+                )
+                if entry_btn is not None:
+                    await asyncio.to_thread(self.core.click, *entry_btn.center)
+                    clicked = True
+        if clicked:
+            await asyncio.sleep(0.45)
+        return clicked
+
     async def launch_and_watch(
         self,
         task_id: str,
@@ -693,27 +727,10 @@ class AppLauncher:
             allow_minimized=True,
         )
         if existing_win is not None:
-            from deskpilot.guardrails import detect_human_handoff_gate, find_passwordless_entry_button
-
             wait_ms = 180 if existing_win.minimized else 80
-            clicked_entry = False
-            async with self.scheduler.acquire_desktop_seat(
-                task_id,
-                expected_hwnd=existing_win.hwnd,
-                wait_settled_ms=wait_ms,
-            ) as seat:
-                snap = seat.snapshot
-                if snap is not None and detect_human_handoff_gate(
-                    window_title=snap.window_title, elements=snap.elements
-                ) is None:
-                    entry_btn = find_passwordless_entry_button(
-                        snap.elements, window_title=snap.window_title
-                    )
-                    if entry_btn is not None:
-                        await asyncio.to_thread(self.core.click, *entry_btn.center)
-                        clicked_entry = True
-            if clicked_entry:
-                await asyncio.sleep(0.45)
+            await self._try_click_passwordless_entry(
+                task_id, existing_win.hwnd, wait_settled_ms=wait_ms
+            )
             elapsed = time.perf_counter() - t0
             sent = False
             if notify_feishu and self.gateway is not None:
@@ -794,12 +811,9 @@ class AppLauncher:
 
                 if woken_win is not None:
                     wait_ms = 180 if woken_win.minimized else 80
-                    async with self.scheduler.acquire_desktop_seat(
-                        f"{task_id}-t1-tray-focus",
-                        expected_hwnd=woken_win.hwnd,
-                        wait_settled_ms=wait_ms,
-                    ):
-                        pass
+                    await self._try_click_passwordless_entry(
+                        f"{task_id}-t1-tray-focus", woken_win.hwnd, wait_settled_ms=wait_ms
+                    )
                     elapsed = time.perf_counter() - t0
                     sent = False
                     if notify_feishu and self.gateway is not None:
@@ -980,6 +994,11 @@ class AppLauncher:
                 detail=f"已拉起应用，但在 {effective_timeout_s:.0f}s 内未检测到主窗口「{watch_substr}」。",
                 activation_tier="tier2_direct" if launched_target else "",
             )
+
+        # Step 2.5: If the newly ready window is a passwordless one-click login splash, enter once safely
+        await self._try_click_passwordless_entry(
+            f"{task_id}-t2-ready", ready_win.hwnd, wait_settled_ms=80
+        )
 
         # Step 3: Capture ready window screenshot and push to Feishu
         sent = False

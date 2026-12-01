@@ -54,14 +54,12 @@ class CommitCheckResult:
     handoff_verdict: GuardrailVerdict | None = None
 
 
-# Hard compliance boundary keywords (NEVER attempt bypass or auto-solve)
-HUMAN_HANDOFF_KEYWORDS: tuple[str, ...] = (
+# Hard compliance boundary keywords (ALWAYS 0-click hard stop, NEVER bypass)
+HARD_HANDOFF_KEYWORDS: tuple[str, ...] = (
     "扫码登录",
     "登录已过期",
     "请重新登录",
     "重新登录",
-    "登录新账号",
-    "切换账号",
     "请在手机上确认",
     "手机确认登录",
     "请在手机微信上确认",
@@ -81,6 +79,15 @@ HUMAN_HANDOFF_KEYWORDS: tuple[str, ...] = (
     "防作弊",
     "人脸核验",
 )
+
+# Account-switch links only trigger HUMAN_HANDOFF_GATE when NO clickable passwordless entry button coexists
+ACCOUNT_SWITCH_ONLY_KEYWORDS: tuple[str, ...] = (
+    "切换账号",
+    "登录新账号",
+)
+
+# Backward-compatible aggregate tuple
+HUMAN_HANDOFF_KEYWORDS: tuple[str, ...] = HARD_HANDOFF_KEYWORDS + ACCOUNT_SWITCH_ONLY_KEYWORDS
 
 # Credential input Edit markers -> always hard-stop HUMAN_HANDOFF_GATE (0 clicks)
 CREDENTIAL_EDIT_KEYWORDS: tuple[str, ...] = (
@@ -152,6 +159,18 @@ def _match_red_light_keyword(text: str) -> str:
     return ""
 
 
+def _find_raw_passwordless_button(elements: Sequence[UIElement]) -> UIElement | None:
+    for el in elements:
+        if not el.enabled or el.role not in ("Button", "Hyperlink", "Text"):
+            continue
+        low = (el.name or "").strip().lower()
+        if not low:
+            continue
+        if any(kw in low for kw in PASSWORDLESS_ENTRY_KEYWORDS):
+            return el
+    return None
+
+
 def detect_human_handoff_gate(
     window_title: str = "",
     elements: Sequence[UIElement] = (),
@@ -169,9 +188,10 @@ def detect_human_handoff_gate(
         if el.value:
             haystacks.append((f"uia_val:{el.role}", el.value))
 
+    # 1. Hard compliance/risk keywords -> ALWAYS 0-click hard stop
     for source, text in haystacks:
         low = text.lower()
-        for kw in HUMAN_HANDOFF_KEYWORDS:
+        for kw in HARD_HANDOFF_KEYWORDS:
             if kw.lower() in low:
                 return GuardrailVerdict(
                     level=RiskLevel.HUMAN_HANDOFF_GATE,
@@ -183,7 +203,7 @@ def detect_human_handoff_gate(
                     matched_keyword=kw,
                 )
 
-    # Credential Edit control check (password / verification code input box -> 0 clicks!)
+    # 2. Credential Edit control check (password / verification code input box -> ALWAYS 0-click hard stop)
     for el in elements:
         if not el.enabled or el.role != "Edit":
             continue
@@ -200,6 +220,22 @@ def detect_human_handoff_gate(
                     matched_keyword=ckw,
                     target_element=el,
                 )
+
+    # 3. Account-switch-only links -> trigger HUMAN_HANDOFF_GATE ONLY when no passwordless entry button coexists
+    if _find_raw_passwordless_button(elements) is None:
+        for source, text in haystacks:
+            low = text.lower()
+            for kw in ACCOUNT_SWITCH_ONLY_KEYWORDS:
+                if kw.lower() in low:
+                    return GuardrailVerdict(
+                        level=RiskLevel.HUMAN_HANDOFF_GATE,
+                        reason=(
+                            f"检测到账号切换/登录新账号门禁（来源={source}，命中关键词「{kw}」，无免密快捷入口）。"
+                            "依据 DeskPilot 安全红线，已立即停止全部自动点击并截图推送飞书交由人工处理。"
+                        ),
+                        matched_rule="account_switch_handoff_gate",
+                        matched_keyword=kw,
+                    )
     return None
 
 
@@ -211,15 +247,7 @@ def find_passwordless_entry_button(
     """Return a clickable passwordless one-click entry button ONLY when no handoff gate is present."""
     if detect_human_handoff_gate(window_title=window_title, elements=elements) is not None:
         return None
-    for el in elements:
-        if not el.enabled or el.role not in ("Button", "Hyperlink", "Text"):
-            continue
-        low = (el.name or "").strip().lower()
-        if not low:
-            continue
-        if any(kw in low for kw in PASSWORDLESS_ENTRY_KEYWORDS):
-            return el
-    return None
+    return _find_raw_passwordless_button(elements)
 
 
 def _is_chat_or_form_submit_key(action: dict[str, Any]) -> str:
