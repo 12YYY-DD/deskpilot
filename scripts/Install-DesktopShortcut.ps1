@@ -1,8 +1,9 @@
 ﻿# PowerShell 5.1 installer for DeskPilot Desktop Shortcut (DeskPilot.lnk)
-# Creates a zero-console-window shortcut launching DeskPilot's 0-MB VRAM Tkinter Control Center.
+# Defaults to native Qt 6.9.3 DeskPilot.exe (dist_qt\DeskPilot.exe); supports -LegacyTk fallback.
 [CmdletBinding()]
 param(
-    [switch]$StartMenu
+    [switch]$StartMenu,
+    [switch]$LegacyTk
 )
 
 $ErrorActionPreference = "Stop"
@@ -10,17 +11,8 @@ $ErrorActionPreference = "Stop"
 $RepoRoot   = Split-Path -Parent $PSScriptRoot
 $PyExe      = "E:\Anaconda\Anaconda3\envs\deskpilot\python.exe"
 $PywExe     = "E:\Anaconda\Anaconda3\envs\deskpilot\pythonw.exe"
+$QtExe      = Join-Path $RepoRoot "dist_qt\DeskPilot.exe"
 $IconPath   = Join-Path $RepoRoot "deskpilot\assets\deskpilot.ico"
-$Arguments  = "-X utf8 -B -s -E -m deskpilot.ui"
-
-if (-not (Test-Path $PyExe)) {
-    Write-Error "Python executable not found: $PyExe"
-    exit 1
-}
-if (-not (Test-Path $PywExe)) {
-    Write-Error "Pythonw executable not found: $PywExe"
-    exit 1
-}
 
 # 1. Ensure multi-size deskpilot.ico exists
 if (-not (Test-Path $IconPath)) {
@@ -32,9 +24,18 @@ if (-not (Test-Path $IconPath)) {
     }
 }
 
-if (-not (Test-Path $IconPath)) {
-    Write-Error "Icon file still missing after generation: $IconPath"
-    exit 1
+if ((-not $LegacyTk) -and (Test-Path $QtExe)) {
+    $TargetPath = $QtExe
+    $Arguments  = ""
+    $Desc       = "DeskPilot 原生桌面控制中心 (Qt 6)"
+} else {
+    if (-not (Test-Path $PywExe)) {
+        Write-Error "Pythonw executable not found: $PywExe"
+        exit 1
+    }
+    $TargetPath = $PywExe
+    $Arguments  = "-X utf8 -B -s -E -m deskpilot.ui"
+    $Desc       = "DeskPilot 零显存桌面控制中心 (Tkinter)"
 }
 
 $WshShell = New-Object -ComObject WScript.Shell
@@ -46,11 +47,11 @@ function New-DeskPilotShortcut {
         New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
     }
     $sc = $WshShell.CreateShortcut($ShortcutPath)
-    $sc.TargetPath       = $PywExe
+    $sc.TargetPath       = $TargetPath
     $sc.Arguments        = $Arguments
     $sc.WorkingDirectory = $RepoRoot
     $sc.IconLocation     = "$IconPath,0"
-    $sc.Description      = "DeskPilot 零显存桌面控制中心"
+    $sc.Description      = $Desc
     $sc.Save()
     Write-Host "[OK] Created shortcut: $ShortcutPath"
 }
@@ -65,7 +66,6 @@ if ($StartMenu) {
     New-DeskPilotShortcut -ShortcutPath $StartMenuLnk
 }
 
-# Verify created shortcut properties
 $verify = $WshShell.CreateShortcut($DesktopLnk)
 Write-Host ("[Verify] TargetPath       : {0}" -f $verify.TargetPath)
 Write-Host ("[Verify] Arguments        : {0}" -f $verify.Arguments)

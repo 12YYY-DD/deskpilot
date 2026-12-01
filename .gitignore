@@ -19,6 +19,8 @@ host_check_preview.*
 # === C++ / CMake Build Artifacts & Binaries ===
 build/
 native/build/
+desktop_qt/build/
+dist_qt/
 CMakeCache.txt
 CMakeFiles/
 *.dll
