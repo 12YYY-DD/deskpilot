@@ -58,7 +58,7 @@ STEP_ACTION_SYSTEM_PROMPT = (
 INTENT_SPLITTER_SYSTEM_PROMPT = (
     "你是 DeskPilot 顶层三域意图拆解器。将用户一句口语指令拆解为按顺序或并发执行的子事件 JSON 数组。\n"
     "输出格式：{\"tasks\":[{\"domain\":\"system|web|software\","
-    "\"intent\":\"system_task|web_task|launch_app|send_im|chatgpt|antigravity|complex_job|screenshot|gui_task\","
+    "\"intent\":\"system_task|web_task|launch_app|send_im|chatgpt|antigravity|delegate_agent|complex_job|screenshot|gui_task\","
     "\"target\":\"目标应用或联系人\",\"summary\":\"简短中文描述\",\"depends_on_prev\":false,\"params\":{}}]}。\n"
     "规则：\n"
     "1. domain=\"system\"（intent=\"system_task\"）：任何电脑系统层面的查询、修改或恢复（音量、静音、屏幕亮度、蓝牙、Wi-Fi、夜间/节能/深色模式、声音输出设备、系统设置、快捷设置面板，以及「调回来/恢复刚才/撤销刚才」等跨轮还原指令）。\n"

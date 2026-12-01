@@ -389,6 +389,8 @@ class BlackboardPipeline:
         revision_feedback_waiter: ReviewFeedbackWaiter | None = None,
         downloads_dir: Path | None = None,
         chatgpt: Any | None = None,
+        chatgpt_desktop: Any | None = None,
+        default_agent_getter: Callable[[], str] | None = None,
     ) -> None:
         self.core = core
         self.scheduler = scheduler
@@ -396,6 +398,8 @@ class BlackboardPipeline:
         self.llm = llm
         self.antigravity = antigravity
         self.chatgpt = chatgpt
+        self.chatgpt_desktop = chatgpt_desktop
+        self._default_agent_getter = default_agent_getter
         self.jobs_root = Path(jobs_root)
         self.app_launcher = app_launcher
         self.deliverables_export_root = (
@@ -619,7 +623,30 @@ class BlackboardPipeline:
     ) -> PipelineResult:
         owner_id = receive_id or self.gateway.config.feishu.owner_open_id
         bb = JobBlackboard.create(self.jobs_root, goal=goal, slug_hint=task_id)
-        use_chatgpt = self.chatgpt is not None and delegate_worker_fn is None and delegate_mode == "auto"
+        goal_low = (goal or "").lower()
+        explicit_agy = ("antigravity" in goal_low) or ("agy" in goal_low)
+        explicit_web_gpt = ("网页版" in goal_low) and ("chatgpt" in goal_low or "gpt" in goal_low)
+        explicit_gpt = ("chatgpt" in goal_low) or ("gpt" in goal_low)
+        default_agent = (
+            self._default_agent_getter() if self._default_agent_getter is not None else "antigravity"
+        )
+        use_chatgpt_web = False
+        use_chatgpt_desktop = False
+        if delegate_worker_fn is None and delegate_mode == "auto":
+            if explicit_agy:
+                pass
+            elif explicit_web_gpt and self.chatgpt is not None:
+                use_chatgpt_web = True
+            elif explicit_gpt:
+                if self.chatgpt_desktop is not None:
+                    use_chatgpt_desktop = True
+                elif self.chatgpt is not None:
+                    use_chatgpt_web = True
+            elif default_agent == "chatgpt_desktop" and self.chatgpt_desktop is not None:
+                use_chatgpt_desktop = True
+            elif self.chatgpt is not None and self._default_agent_getter is None:
+                use_chatgpt_web = True
+        use_chatgpt = use_chatgpt_web
 
         # Resolve & lock real non-zero target HWND upfront when called with target_hwnd == 0
         active_hwnd = int(target_hwnd)
@@ -712,6 +739,13 @@ class BlackboardPipeline:
 
             if use_chatgpt:
                 del_res = await self._delegate_chatgpt_round(bb, task_id, current_round, revision_path, owner_id)
+            elif use_chatgpt_desktop and self.chatgpt_desktop is not None:
+                del_res = await self.chatgpt_desktop.delegate_blackboard_job(
+                    f"{task_id}-r{current_round}",
+                    bb.brief_path,
+                    current_round,
+                    revision_path=revision_path,
+                )
             else:
                 del_res = await self.antigravity.delegate_blackboard_job(
                     f"{task_id}-r{current_round}",
