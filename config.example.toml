@@ -1,0 +1,54 @@
+# DeskPilot 配置文件模板
+# 使用步骤：
+#   1. 复制本文件为同目录下的 config.toml（config.toml 已被 .gitignore 严格忽略，严禁提交密钥）
+#   2. 填入飞书自建应用的 app_id 与 app_secret
+#   3. 首次运行可先留空 owner_open_id（系统将进入「首次配对只读模式」，你给机器人发一条消息后，
+#      控制台会醒目打印你的 open_id，将其填回 config.toml 重启即可解锁操控）
+
+[feishu]
+app_id = ""
+app_secret = ""
+owner_open_id = ""
+domain = "https://open.feishu.cn"
+log_level = "INFO"
+
+[asr]
+# 推荐模型：base（约 145 MB，中文日常指令极快）或 small（约 465 MB，中文识别更准）
+model_size = "base"
+# 本地模型缓存目录（相对路径基于仓库根目录 E:\deskpilot，已在 .gitignore 中忽略）
+model_dir = "models/whisper"
+# 零显存常驻硬约束：强制纯 CPU INT8 推理，0 MB GPU 显存占用
+device = "cpu"
+compute_type = "int8"
+language = "zh"
+# 0 表示由 CTranslate2 自动按物理核心分配线程
+cpu_threads = 0
+beam_size = 5
+vad_filter = false
+# HuggingFace 镜像站（首次自动下载模型权重时优先使用，无需额外配置外部代理）
+hf_endpoint = "https://hf-mirror.com"
+
+[deepseek]
+api_key = ""
+base_url = "https://api.deepseek.com"
+reasoner_model = "deepseek-v4-pro"
+chat_model = "deepseek-flash"
+flash_model = "deepseek-flash"
+# 可选：若多模态视觉使用独立兼容端点/密钥，在此覆盖；留空则默认复用上方 base_url 与 api_key（deepseek-flash 原生支持 image_url）
+vision_base_url = ""
+vision_api_key = ""
+timeout_seconds = 60.0
+
+[apps]
+# 可选：自定义口语别名 -> 启动器/快捷方式关键词或可执行路径
+# "星铁" = "StarRail"
+# "原神" = "Genshin"
+
+[scheduler]
+max_bg_concurrency = 4
+max_stage_steps = 10
+
+[paths]
+output_dir = "outputs"
+jobs_dir = "outputs/_blackboard_runs"
+logs_dir = "logs"

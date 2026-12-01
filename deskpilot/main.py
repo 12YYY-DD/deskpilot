@@ -1,0 +1,683 @@
+"""DeskPilot Daemon Main Entrypoint (Layers 0-4 Wired Together).
+
+Usage:
+  Self-check mode:  python -X utf8 -B -s -E -m deskpilot.main --check
+  Daemon mode:      python -X utf8 -B -s -E -m deskpilot.main [--config config.toml]
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import os
+import shutil
+import signal
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from deskpilot.config import ConfigLoadError, DeskPilotConfig, PathsConfig, load_config
+from deskpilot.core_bridge import DeskCore, default_dll_path
+
+if TYPE_CHECKING:
+    from deskpilot.gateway_feishu import IncomingMessage
+    from deskpilot.scheduler import ProgressCardTracker, SubTaskSpec
+
+logger = logging.getLogger("deskpilot")
+
+
+def _match_known_im_app(raw: str) -> str:
+    """Return canonical IM app name only if raw matches a known IM client word."""
+    low = (raw or "").strip().lower()
+    if not low:
+        return ""
+    if any(k in low for k in ("微信", "wechat", "weixin")):
+        return "微信"
+    if "qq" in low:
+        return "QQ"
+    if any(k in low for k in ("飞书", "lark", "feishu")):
+        return "飞书"
+    return ""
+
+
+def _configure_logging(level_name: str = "INFO") -> None:
+    level = getattr(logging, level_name.upper(), logging.INFO)
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+
+def _query_process_vram_mb() -> str:
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+        )
+        if proc.returncode != 0:
+            return "n/a"
+        pid = os.getpid()
+        for line in proc.stdout.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 2 and parts[0].isdigit() and int(parts[0]) == pid:
+                return f"{int(float(parts[1]))} MB"
+        return "0 MB"
+    except Exception:
+        return "n/a"
+
+
+class DeskPilotApp:
+    """Top-level async daemon coordinating all five architecture layers."""
+
+    def __init__(self, config: DeskPilotConfig) -> None:
+        from deskpilot.adapters.antigravity_ctl import AntigravityController
+        from deskpilot.adapters.app_launcher import AppCatalog, AppLauncher
+        from deskpilot.adapters.chatgpt_web import ChatGPTWebExecutor
+        from deskpilot.adapters.im_messenger import IMMessenger
+        from deskpilot.asr_local import LocalASR
+        from deskpilot.blackboard import BlackboardPipeline
+        from deskpilot.domain_executors import SystemDomainExecutor, WebEdgeExecutor
+        from deskpilot.gateway_feishu import FeishuGateway
+        from deskpilot.llm_deepseek import DeepSeekClient
+        from deskpilot.scheduler import ConversationHistory, IntentSplitter, ResourceLockScheduler
+
+        self.config = config
+        config.paths.ensure_output_dirs()
+        self.core = DeskCore()
+        self.asr = LocalASR(config.asr)
+        self.llm = DeepSeekClient(config.deepseek) if config.deepseek.api_key else None
+        self.gateway = FeishuGateway(config, on_message=self.handle_incoming_message)
+        self.scheduler = ResourceLockScheduler(
+            self.core,
+            gateway=self.gateway,
+            max_bg_concurrency=config.scheduler.max_bg_concurrency,
+        )
+        self.splitter = IntentSplitter(self.llm)
+        self.history = ConversationHistory(max_turns=8)
+        self.app_launcher = AppLauncher(
+            self.core,
+            self.scheduler,
+            gateway=self.gateway,
+            catalog=AppCatalog(custom_aliases=config.apps.aliases),
+        )
+        self.im_messenger = IMMessenger(
+            self.core,
+            self.scheduler,
+            self.gateway,
+            catalog=self.app_launcher.catalog,
+            app_launcher=self.app_launcher,
+        )
+        self.antigravity = AntigravityController(
+            self.core,
+            self.scheduler,
+            app_launcher=self.app_launcher,
+            tasks_output_root=config.paths.resolved_antigravity_tasks_dir(),
+        )
+        # Active owner revision-feedback futures for Phase 4 multi-round blackboard review
+        self._revision_waiters: dict[str, tuple[str, asyncio.Future[str]]] = {}
+        self.blackboard_pipeline = BlackboardPipeline(
+            self.core,
+            self.scheduler,
+            self.gateway,
+            self.llm,
+            self.antigravity,
+            jobs_root=config.paths.resolved_jobs_dir(),
+            app_launcher=self.app_launcher,
+            deliverables_export_root=config.paths.resolved_deliverables_dir(),
+            captures_dir=config.paths.resolved_captures_dir(),
+            revision_feedback_waiter=self.await_revision_feedback,
+        )
+        self.system_executor = SystemDomainExecutor(
+            self.core,
+            self.scheduler,
+            self.llm,
+            self.blackboard_pipeline.stage_runner,
+            gateway=self.gateway,
+        )
+        self.web_executor = WebEdgeExecutor(
+            self.core,
+            self.scheduler,
+            self.blackboard_pipeline.stage_runner,
+            self.app_launcher,
+            deliverables_export_root=config.paths.resolved_deliverables_dir(),
+        )
+        self.chatgpt = ChatGPTWebExecutor(self.core, self.scheduler, self.gateway, self.blackboard_pipeline.stage_runner)
+        self.blackboard_pipeline.chatgpt = self.chatgpt
+
+    async def await_revision_feedback(self, owner_open_id: str, job_id: str, timeout_s: float = 600.0) -> str:
+        """Suspend a Phase 4 review round until the owner replies with voice/text feedback."""
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[str] = loop.create_future()
+        old = self._revision_waiters.get(owner_open_id)
+        if old is not None and not old[1].done():
+            old[1].cancel()
+        self._revision_waiters[owner_open_id] = (job_id, fut)
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout_s)
+        finally:
+            cur = self._revision_waiters.get(owner_open_id)
+            if cur is not None and cur[1] is fut:
+                self._revision_waiters.pop(owner_open_id, None)
+
+    def _try_route_revision_feedback(self, owner_id: str, text: str) -> bool:
+        """Route voice/text reply to a pending Phase 4 revision waiter while passing system commands."""
+        waiter = self._revision_waiters.get(owner_id)
+        if waiter is None or waiter[1].done():
+            return False
+
+        clean = text.strip()
+        # Allow 0-token system commands to pass through without consuming revision feedback!
+        if self.splitter.try_fast_split(clean) is not None:
+            return False
+
+        job_id, fut = waiter
+        if clean in ("取消修改", "不改了", "停止修改"):
+            fut.set_result("")
+            logger.info("[DeskPilotApp] Revision cancelled by owner for job=%s", job_id)
+            return True
+
+        stripped = clean
+        for prefix in ("修改：", "修改:", "返修：", "返修:"):
+            if stripped.startswith(prefix):
+                stripped = stripped[len(prefix) :].strip()
+                break
+        fut.set_result(stripped)
+        logger.info("[DeskPilotApp] Delivered revision feedback to job=%s (%d chars)", job_id, len(stripped))
+        return True
+
+    async def handle_incoming_message(self, msg: IncomingMessage) -> None:
+        """Inbound Feishu event router: audio -> CPU ASR -> IntentSplitter -> concurrent scheduler."""
+        owner_id = msg.sender_open_id or self.config.feishu.owner_open_id
+        try:
+            command_text = msg.text.strip()
+            image_bytes = msg.binary_bytes if msg.msg_type in ("image", "post") else None
+
+            if msg.msg_type == "audio":
+                if not msg.binary_bytes:
+                    await self.gateway.send_text_async(owner_id, "⚠️ 收到语音消息但音频下载为空，请重试。")
+                    return
+                asr_res = await self.asr.transcribe_bytes_async(msg.binary_bytes)
+                command_text = asr_res.text.strip()
+                await self.gateway.send_text_async(
+                    owner_id,
+                    f"🎙️ 语音识别（{asr_res.transcribe_ms:.0f} ms，0 MB 显存）：{command_text or '(空)'}",
+                )
+                if not command_text:
+                    return
+            elif msg.msg_type == "image" and not command_text:
+                await self.gateway.send_text_async(
+                    owner_id,
+                    "🖼️ 已收到图片。建议在飞书使用图文混排说明要发给谁或要做什么，例如「把这张图发给微信里的张三」。",
+                )
+                return
+
+            if not command_text:
+                return
+
+            # If a Phase 4 blackboard job is awaiting owner revision feedback, route voice/text directly
+            if self._try_route_revision_feedback(owner_id, command_text):
+                await self.gateway.send_text_async(owner_id, "📝 已收到修改意见，正在写入黑板并驱动新一轮 Antigravity 打磨…")
+                return
+
+            hist_obj = getattr(self, "history", None)
+            recent_hist = hist_obj.format_history() if hist_obj is not None else ""
+            if recent_hist:
+                subtasks = await self.splitter.split(
+                    command_text, image_bytes=image_bytes, recent_history=recent_hist
+                )
+            else:
+                subtasks = await self.splitter.split(command_text, image_bytes=image_bytes)
+            # Clear stale idle-period takeover latch before starting a brand-new batch
+            if not self.scheduler.active_tasks and not self.scheduler.is_seat_locked:
+                await asyncio.to_thread(self.core.reset_human_takeover)
+            _results, tracker = await self.scheduler.submit_batch(
+                subtasks,
+                self._execute_subtask,
+                batch_title=f"⚡ DeskPilot 任务（{len(subtasks)} 项）",
+                receive_id=owner_id,
+            )
+            if hist_obj is not None:
+                hist_obj.add_turn(command_text, tracker.context_pool)
+        except Exception as exc:
+            logger.exception("[DeskPilotApp] Top-level message handling error: %s", exc)
+            try:
+                await self.gateway.send_text_async(owner_id, f"❌ 指令执行异常：{exc}")
+            except Exception:
+                pass
+
+    async def _execute_subtask(self, spec: SubTaskSpec, tracker: ProgressCardTracker) -> Any:
+        owner_id = self.config.feishu.owner_open_id
+        hist_obj = getattr(self, "history", None)
+        recent_hist = hist_obj.format_history() if hist_obj is not None else ""
+        batch_upstream = tracker.context_pool.format_upstream_context()
+        ctx_sections: list[str] = []
+        if recent_hist:
+            ctx_sections.append(f"【最近对话历史】\n{recent_hist}")
+        if batch_upstream:
+            ctx_sections.append(f"【本轮前置任务产物】\n{batch_upstream}")
+        upstream_ctx = "\n\n".join(ctx_sections)
+        upstream_files = tracker.context_pool.latest_files()
+        hist_ref_files: list[Path] = []
+        if not upstream_files and hist_obj is not None:
+            ref_low = (spec.raw_text or spec.summary or "").lower()
+            if any(k in ref_low for k in ("刚才", "刚刚", "上一轮", "那张", "那个", "下的图", "下载的")):
+                hist_ref_files = hist_obj.latest_files()
+                upstream_files = list(hist_ref_files)
+
+        if spec.intent == "screenshot":
+            cap = await asyncio.to_thread(self.core.capture_screen, 0, None, "jpeg", 82)
+            saved_path: Path | None = None
+            try:
+                cap_dir = self.config.paths.resolved_captures_dir()
+                cap_dir.mkdir(parents=True, exist_ok=True)
+                ts_scr = datetime.now().strftime("%Y%m%d_%H%M%S")
+                saved_path = cap_dir / f"screen_{ts_scr}.jpg"
+                saved_path.write_bytes(cap.data)
+            except OSError as exc:
+                logger.debug("[DeskPilotApp] Failed saving screenshot archive: %s", exc)
+            await self.gateway.send_image_bytes_async(owner_id, cap.data)
+            tracker.context_pool.record(
+                task_id=spec.task_id,
+                domain=spec.domain,
+                intent=spec.intent,
+                summary=spec.summary,
+                ok=True,
+                screenshot_path=saved_path,
+                image_bytes=cap.data,
+            )
+            return cap
+
+        if spec.intent == "status":
+            await self.gateway.send_text_async(owner_id, "📊 当前状态：\n" + self.scheduler.status_summary())
+            return "status_sent"
+
+        if spec.intent == "reset_takeover":
+            await asyncio.to_thread(self.core.reset_human_takeover)
+            await self.gateway.send_text_async(owner_id, "✅ 已复位真人物理让权标志，恢复自动调度。")
+            return "takeover_reset"
+
+        # ---------------------------------------------------------------------
+        # Domain 1: `system` -> General SystemDomainExecutor (zero business hooks)
+        # ---------------------------------------------------------------------
+        if spec.domain == "system" or spec.intent == "system_task":
+            goal = str(spec.params.get("goal") or spec.raw_text or spec.summary)
+            res = await self.system_executor.execute(
+                spec.task_id,
+                goal,
+                upstream_context=upstream_ctx,
+                receive_id=owner_id,
+            )
+            tracker.context_pool.record(
+                task_id=spec.task_id,
+                domain="system",
+                intent="system_task",
+                summary=spec.summary,
+                ok=res.ok,
+                window_title=res.window_title,
+                output_note=res.detail,
+                extracted_texts=res.extracted_texts,
+                files=res.files,
+            )
+            if owner_id:
+                icon = "⚙️" if res.ok else "⚠️"
+                await self.gateway.send_text_async(owner_id, f"{icon} [系统] {res.detail}")
+            return res
+
+        # ---------------------------------------------------------------------
+        # Domain 2: `web` -> General WebEdgeExecutor (Microsoft Edge container)
+        # ---------------------------------------------------------------------
+        if spec.domain == "web" or spec.intent == "web_task":
+            goal = str(spec.params.get("goal") or spec.raw_text or spec.summary)
+            url = str(spec.params.get("url") or "").strip()
+            query = str(spec.params.get("query") or "").strip()
+            res = await self.web_executor.execute(
+                spec.task_id,
+                goal,
+                url=url,
+                query=query,
+                upstream_context=upstream_ctx,
+                receive_id=owner_id,
+            )
+            tracker.context_pool.record(
+                task_id=spec.task_id,
+                domain="web",
+                intent="web_task",
+                summary=spec.summary,
+                ok=res.ok,
+                window_title=res.window_title,
+                output_note=res.detail,
+                extracted_texts=res.extracted_texts,
+                files=res.files,
+            )
+            if owner_id:
+                icon = "🌐" if res.ok else "⚠️"
+                msg_line = f"{icon} [网页-Edge] {res.detail}"
+                if res.files:
+                    msg_line += "\n📁 归档文件：" + "、".join(str(p) for p in res.files)
+                await self.gateway.send_text_async(owner_id, msg_line)
+            return res
+
+        # ---------------------------------------------------------------------
+        # Domain 3: `software` -> Preserves 3-Tier AppLauncher + IM + Antigravity + Blackboard
+        # ---------------------------------------------------------------------
+        if spec.intent == "launch_app":
+            app_name = str(spec.params.get("app_name") or spec.target or spec.raw_text)
+            res = await self.app_launcher.launch_and_watch(
+                spec.task_id, app_name, receive_id=owner_id
+            )
+            tracker.context_pool.record(
+                task_id=spec.task_id,
+                domain="software",
+                intent=spec.intent,
+                summary=spec.summary,
+                ok=res.ok,
+                window_title=res.ready_title,
+                output_note=res.detail,
+            )
+            if not res.ok:
+                await self.gateway.send_text_async(owner_id, f"⚠️ 启动「{app_name}」未就绪：{res.detail}")
+            return res
+
+        if spec.intent == "send_im":
+            param_app = _match_known_im_app(str(spec.params.get("app") or ""))
+            target_app = _match_known_im_app(spec.target)
+            app_name = param_app or target_app or "微信"
+
+            from deskpilot.adapters.im_messenger import IMSendResult
+            from deskpilot.scheduler import _extract_im_recipient_and_body
+
+            raw_rec, raw_body = _extract_im_recipient_and_body(spec.raw_text)
+            recipient = str(spec.params.get("recipient") or "").strip()
+            if not recipient and spec.target and not target_app:
+                recipient = spec.target.strip()
+            if not recipient:
+                recipient = raw_rec
+
+            msg_text = str(
+                spec.params.get("text")
+                or spec.params.get("content")
+                or spec.params.get("message")
+                or ""
+            ).strip()
+            if not msg_text:
+                msg_text = raw_body or str(spec.params.get("instruction") or spec.raw_text).strip()
+
+            if not recipient:
+                reason = f"未明确识别「{app_name}」收件人，请补充联系人姓名后重试。"
+                if owner_id:
+                    await self.gateway.send_text_async(owner_id, f"⚠️ {app_name}消息未发出：{reason}")
+                return IMSendResult(
+                    ok=False,
+                    status="error",
+                    recipient="",
+                    app_name=app_name,
+                    reason=reason,
+                )
+
+            attach_files = upstream_files if ((spec.depends_on_prev or bool(hist_ref_files)) and upstream_files) else []
+            attach_img = spec.image_bytes or (
+                tracker.context_pool.latest_image_bytes() if (spec.depends_on_prev and not attach_files) else None
+            )
+            res = await self.im_messenger.send_message(
+                spec.task_id,
+                app_name=app_name,
+                recipient=recipient,
+                text=msg_text,
+                image_bytes=attach_img,
+                file_paths=attach_files,
+                receive_id=owner_id,
+            )
+            tracker.context_pool.record(
+                task_id=spec.task_id,
+                domain="software",
+                intent=spec.intent,
+                summary=spec.summary,
+                ok=res.ok,
+                window_title=res.window_title,
+                output_note=res.reason,
+                files=attach_files,
+            )
+            if owner_id:
+                if not res.ok:
+                    await self.gateway.send_text_async(
+                        owner_id, f"⚠️ {res.app_name}消息未发出：{res.reason}"
+                    )
+                else:
+                    await self.gateway.send_text_async(
+                        owner_id, f"✅ 已向{res.app_name}「{res.recipient}」发送消息：{res.reason}"
+                    )
+                    if res.receipt_jpeg:
+                        await self.gateway.send_image_bytes_async(owner_id, res.receipt_jpeg)
+            return res
+
+        if spec.intent == "chatgpt":
+            from deskpilot.adapters.chatgpt_web import ChatGPTResult
+            from deskpilot.blackboard import IMAGE_SUFFIXES
+
+            prompt = str(spec.params.get("prompt") or spec.raw_text)
+            use_recent = spec.params.get("use_recent_files") or any(
+                cue in prompt for cue in ("刚才那张图", "刚刚", "刚才下", "上一轮", "那张图")
+            )
+            if not upstream_files and use_recent and hist_obj is not None:
+                upstream_files = hist_obj.latest_files()
+            wants_image = any(cue in prompt for cue in ("图片", "那张图", "配图", "这张图"))
+            if wants_image:
+                upstream_files = [p for p in upstream_files if p.suffix.lower() in IMAGE_SUFFIXES]
+            if use_recent and wants_image and not upstream_files and not spec.image_bytes:
+                # Recover the most recent single-image browser archive after a daemon restart.
+                root = self.config.paths.resolved_deliverables_dir()
+                archives = sorted(p for p in root.glob("web_*") if p.is_dir() and any(p.iterdir()))
+                if archives:
+                    images = [p for p in archives[-1].iterdir() if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES]
+                    if len(images) == 1:
+                        upstream_files = images
+            files = list(upstream_files)
+            invalid_image = False
+            if spec.image_bytes:
+                from io import BytesIO
+                from uuid import uuid4
+                from PIL import Image
+
+                dest = self.config.paths.resolved_captures_dir() / f"chatgpt_attachment_{uuid4().hex}.png"
+                try:
+                    with Image.open(BytesIO(spec.image_bytes)) as image:
+                        image.save(dest, format="PNG")
+                    files.append(dest)
+                except (OSError, ValueError):
+                    invalid_image = True
+            if invalid_image:
+                result = ChatGPTResult(False, "error", "飞书图片无法解码。")
+            elif use_recent and not files and any(k in prompt for k in ("图", "附件", "文件")):
+                result = ChatGPTResult(False, "error", "找不到本次指令引用的归档附件。")
+            else:
+                result = await self.chatgpt.execute(
+                    spec.task_id, prompt, files=files, receive_id=owner_id,
+                    continue_task=spec.params.get("continue_task") is True,
+                )
+            tracker.context_pool.record(
+                task_id=spec.task_id, domain="software", intent=spec.intent, summary=spec.summary,
+                ok=result.ok, output_note=result.reply or result.detail,
+            )
+            if result.ok:
+                for offset in range(0, len(result.reply), 5000):
+                    await self.gateway.send_text_async(owner_id, result.reply[offset:offset + 5000])
+            elif result.status != "human_handoff":
+                await self.gateway.send_text_async(owner_id, f"⚠️ ChatGPT 委派失败：{result.detail}")
+            return result
+
+        if spec.intent == "antigravity":
+            prompt = str(spec.params.get("prompt") or spec.raw_text)
+            mode = str(spec.params.get("mode") or "window").lower()
+            if mode == "cli":
+                res = await self.antigravity.run_cli_task(spec.task_id, prompt)
+            else:
+                raw_low = (spec.raw_text or prompt).lower()
+                continue_current = any(
+                    k in raw_low for k in ("当前对话", "继续当前", "在当前会话", "接着聊", "继续刚才")
+                )
+                targets_repo = any(
+                    k in raw_low for k in ("deskpilot", "当前项目", "这个仓库", "当前仓库", "本仓库")
+                )
+                open_new = not continue_current
+                use_projectless = open_new and (not targets_repo)
+                res = await self.antigravity.send_to_window(
+                    spec.task_id,
+                    prompt,
+                    image_bytes=spec.image_bytes,
+                    open_new_chat=open_new,
+                    projectless=use_projectless,
+                    submit_after_paste=True,
+                    context_files=upstream_files,
+                    upstream_context=upstream_ctx,
+                )
+            tracker.context_pool.record(
+                task_id=spec.task_id,
+                domain="software",
+                intent=spec.intent,
+                summary=spec.summary,
+                ok=res.ok,
+                window_title=res.window_title,
+                output_note=res.detail,
+            )
+            msg_line = f"🤖 Antigravity：{res.detail}"
+            if res.output_dir:
+                msg_line += f"\n📁 专属产出目录：`{res.output_dir}`"
+            await self.gateway.send_text_async(owner_id, msg_line)
+            return res
+
+        if spec.intent == "complex_job":
+            goal = str(spec.params.get("goal") or spec.raw_text)
+            res = await self.blackboard_pipeline.run_five_stage_job(
+                spec.task_id,
+                goal=goal,
+                target_hwnd=0,
+                receive_id=owner_id,
+            )
+            tracker.context_pool.record(
+                task_id=spec.task_id,
+                domain="software",
+                intent=spec.intent,
+                summary=spec.summary,
+                ok=res.ok,
+                output_note=res.reason,
+                files=res.deliverables,
+            )
+            await self.gateway.send_text_async(
+                owner_id,
+                f"📋 复杂黑板任务结束（状态={res.status}，共 {res.rounds_completed} 轮）：{res.reason}",
+            )
+            return res
+
+        res = await self.blackboard_pipeline.stage_runner.run_stage(
+            spec.task_id,
+            stage_goal=spec.raw_text or spec.summary,
+            target_hwnd=0,
+            extra_context=upstream_ctx,
+            stop_on_red_light=False,
+            receive_id=owner_id,
+        )
+        tracker.context_pool.record(
+            task_id=spec.task_id,
+            domain="software",
+            intent=spec.intent,
+            summary=spec.summary,
+            ok=res.ok,
+            window_title=res.window_title,
+            output_note=res.reason,
+            extracted_texts=res.extracted_texts,
+        )
+        if owner_id:
+            await self.gateway.send_text_async(
+                owner_id,
+                f"🖥️ 桌面任务「{spec.summary}」结束（状态={res.status}，步数={res.steps_taken}）：{res.reason}",
+            )
+        return res
+
+    async def run_forever(self) -> None:
+        self.core.init(enable_takeover_hook=True)
+        loop = asyncio.get_running_loop()
+        self.gateway.set_main_loop(loop)
+        self.gateway.start_background(main_loop=loop)
+
+        stop_event = asyncio.Event()
+
+        def _request_stop(*_args: object) -> None:
+            loop.call_soon_threadsafe(stop_event.set)
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                signal.signal(sig, _request_stop)
+            except Exception:
+                pass
+
+        logger.info("DeskPilot daemon running (VRAM=%s). Press Ctrl+C to stop.", _query_process_vram_mb())
+        try:
+            await stop_event.wait()
+        finally:
+            self.gateway.stop()
+            self.core.shutdown()
+            logger.info("DeskPilot daemon stopped cleanly.")
+
+
+def run_startup_check(config_path: str | None = None) -> int:
+    print("=" * 68)
+    print("DeskPilot Startup Self-Check (--check)")
+    print("=" * 68)
+    dll = default_dll_path()
+    with DeskCore(dll) as core:
+        wins = core.list_windows()
+        tk = core.is_human_takeover()
+        print(f"[OK] Native DLL: {dll} ({dll.stat().st_size / 1024:.1f} KB, windows={len(wins)}, takeover={tk.takeover})")
+
+    try:
+        cfg = load_config(config_path)
+        out_root = cfg.paths.ensure_output_dirs()
+        print(
+            f"[OK] Config loaded: pairing_mode={cfg.is_pairing_mode}, "
+            f"asr={cfg.asr.model_size}/{cfg.asr.device}/{cfg.asr.compute_type}, "
+            f"deepseek_key={'set' if cfg.deepseek.api_key else 'empty'}"
+        )
+        print(f"[OK] Output directory ready: {out_root}")
+    except ConfigLoadError as exc:
+        out_root = PathsConfig().ensure_output_dirs()
+        print(f"[WARN] Config not ready yet:\n{exc}")
+        print(f"[OK] Output directory ready: {out_root}")
+
+    agy_bin = shutil.which("agy")
+    print(f"[INFO] agy CLI: {agy_bin or 'not found in PATH (window UIA mode available)'}")
+    print(f"[OK] GPU VRAM check: {_query_process_vram_mb()}")
+    print("=" * 68)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="DeskPilot multi-task desktop agent daemon")
+    parser.add_argument("--config", default=None, help="Path to config.toml")
+    parser.add_argument("--check", action="store_true", help="Run non-blocking startup self-check and exit")
+    args = parser.parse_args(argv)
+
+    _configure_logging("INFO")
+    if args.check:
+        return run_startup_check(args.config)
+
+    try:
+        cfg = load_config(args.config)
+        cfg.validate_feishu_credentials()
+    except ConfigLoadError as exc:
+        print(f"\n[配置错误]\n{exc}\n", file=sys.stderr)
+        return 2
+
+    _configure_logging(cfg.feishu.log_level)
+    app = DeskPilotApp(cfg)
+    asyncio.run(app.run_forever())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

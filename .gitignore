@@ -1,0 +1,62 @@
+# === Secrets & Local Config (NEVER COMMIT) ===
+config.toml
+*.secret.toml
+.env
+.env.*
+*.key
+*.pem
+credentials*.json
+
+# === Runtime Workspace & Logs ===
+outputs/
+jobs/
+logs/
+*.log
+preview_*.jpg
+preview_*.png
+host_check_preview.*
+
+# === C++ / CMake Build Artifacts & Binaries ===
+build/
+native/build/
+CMakeCache.txt
+CMakeFiles/
+*.dll
+*.exe
+*.pdb
+*.lib
+*.a
+*.o
+*.obj
+deskpilot/_bin/
+
+# === Model Caches (Zero-Commit Local Weights) ===
+models/
+.cache/
+whisper_cache/
+huggingface/
+*.bin
+*.onnx
+*.gguf
+*.pt
+*.pth
+
+# === Python Bytecode & Test Caches ===
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+.venv/
+venv/
+
+# === OS & Editor Junk ===
+.vscode/
+.idea/
+*.tmp
+*.bak
+Thumbs.db
+.DS_Store
