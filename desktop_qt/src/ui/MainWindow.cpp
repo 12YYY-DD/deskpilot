@@ -4,8 +4,10 @@
 
 #include <QApplication>
 #include <QCloseEvent>
+#include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDir>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QGridLayout>
@@ -110,7 +112,7 @@ void MainWindow::buildUi() {
     titleLay->addStretch(1);
 
     auto* btnTray = new QPushButton(QStringLiteral("后台托盘"), m_titleBar);
-    btnTray->setObjectName(QStringLiteral("WinCtrlBtn"));
+    btnTray->setObjectName(QStringLiteral("WinTrayBtn"));
     btnTray->setToolTip(QStringLiteral("隐藏窗口至系统托盘继续后台值守"));
     connect(btnTray, &QPushButton::clicked, this, &MainWindow::onMinimizeToTrayClicked);
 
@@ -447,10 +449,12 @@ void MainWindow::restoreAndRaise() {
 
 void MainWindow::closeEvent(QCloseEvent* event) {
     m_forceQuit = true;
-    m_controller->gracefulShutdown();
+    hide();
     if (m_trayIcon) {
         m_trayIcon->hide();
     }
+    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 30);
+    m_controller->gracefulShutdown();
     event->accept();
     qApp->quit();
 }

@@ -187,12 +187,15 @@ class LocalIpcServer:
         self._clients.clear()
         for ws in clients:
             try:
-                await ws.close(1001, "Server shutting down")
+                await asyncio.wait_for(ws.close(1001, "Server shutting down"), timeout=0.25)
             except Exception:
                 pass
         if self._server is not None:
             self._server.close()
-            await self._server.wait_closed()
+            try:
+                await asyncio.wait_for(self._server.wait_closed(), timeout=0.25)
+            except Exception:
+                pass
             self._server = None
         self.mirror.write_snapshot(self.build_snapshot())
 

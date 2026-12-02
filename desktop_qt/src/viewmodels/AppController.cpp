@@ -60,11 +60,11 @@ void AppController::startDaemon() {
 void AppController::stopDaemon() {
     if (m_ipc.isConnected()) {
         m_ipc.sendCommand(QStringLiteral("service_stop"));
-        QCoreApplication::processEvents(QEventLoop::AllEvents, 120);
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 60);
     }
     m_ipc.disconnectFromEndpoint();
     if (!m_externalMode) {
-        m_daemon.stopDaemon(1200);
+        m_daemon.stopDaemon(800);
     }
     m_snapshot.serviceState = QStringLiteral("stopped");
     m_snapshot.feishuWs = QStringLiteral("stopped");
@@ -209,11 +209,11 @@ void AppController::gracefulShutdown() {
     m_pollTimer.stop();
     if (m_ipc.isConnected() && !m_externalMode) {
         m_ipc.sendCommand(QStringLiteral("service_stop"));
-        QCoreApplication::processEvents(QEventLoop::AllEvents, 120);
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 60);
     }
     m_ipc.disconnectFromEndpoint();
     if (!m_externalMode) {
-        m_daemon.stopDaemon(1200);
+        m_daemon.stopDaemon(800);
     }
 }
 
