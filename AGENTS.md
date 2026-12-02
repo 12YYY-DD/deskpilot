@@ -9,6 +9,7 @@
    - `E:\deskpilot\plan\`：所有阶段计划与演进路线图 `.md` 文档（当前最新规划见 [`plan/v2_expert_system_plan.md`](plan/v2_expert_system_plan.md)）；
    - `E:\deskpilot\交接\`：所有交接文档与里程碑台账（主文档 [`交接/IMPLEMENTATION_PLAYBOOK.md`](交接/IMPLEMENTATION_PLAYBOOK.md)）；
    - `E:\deskpilot\docs\`：架构设计 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 与工作流规范 [`docs/WORKFLOW.md`](docs/WORKFLOW.md)；
+   - `E:\deskpilot\CHANGELOG.md`：项目完整版本演进史与研发过程录（按每轮问题、技术栈、解决方案与量化结果持续追加）；
    - `E:\deskpilot\README.md`：项目总览（严守 Gate 4 保护的 9 个必检词条）。
 3. **双对话职责边界**：
    - 架构师对话只读审计代码/遥测（`logs/ui_state_snapshot.json` 与 `logs/ui_events.jsonl`）、负责架构与施工指令编写，并维护上述 `.md` 文档，不直接改写代码/脚本/配置；

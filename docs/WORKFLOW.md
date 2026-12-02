@@ -15,6 +15,7 @@
    | `E:\deskpilot\plan\` | 存放所有阶段计划、演进路线图与待评审方案（如 `plan/v2_expert_system_plan.md`） | 方案设计、决策拍板、阶段启动或里程碑状态变化时**实时更新** |
    | `E:\deskpilot\交接\` | 存放所有阶段交接手册、研发进展台账、宿主机环境常量与门禁验收命令（主文件 `交接/IMPLEMENTATION_PLAYBOOK.md`） | **每完成一个完整阶段并验收通过后必须同步更新** |
    | `E:\deskpilot\docs\` | 存放当前有效系统架构设计（`docs/ARCHITECTURE.md`）与本工作流规范（`docs/WORKFLOW.md`） | 架构变更或协作流程演进时同步更新 |
+   | `E:\deskpilot\CHANGELOG.md` | 存放项目全过程版本演进史（记录每一轮的问题、技术栈、解决方案与量化指标） | **每完成一个迭代轮次或里程碑发布后持续追加** |
    | `E:\deskpilot\README.md` | 面向使用者的快速上手与运行说明 | 阶段发布时同步更新，且**必须保留 Gate 4 保护的 9 个必检词条** |
    | `E:\deskpilot\AGENTS.md` | 仓库根目录自动发现入口，确保任何新切换的模型/对话自动继承本工作流 | 顶层规则变更时同步 |
 
@@ -27,10 +28,10 @@
   - 只读审查源码、Git 历史、测试与实时诊断遥测；
   - 负责五层架构设计、算法取舍、输出可直接复制给施工对话执行的精准施工指令；
   - **严禁直接修改代码/脚本/配置文件（`.cpp` / `.h` / `.py` / `.ps1` / `.toml` / `.cmd`）**；
-  - **允许且负责直接维护 `.md` 项目文档**（`plan/`、`交接/`、`docs/`、`README.md`、`AGENTS.md`）。
+  - **允许且负责直接维护 `.md` 项目文档**（`plan/`、`交接/`、`docs/`、`CHANGELOG.md`、`README.md`、`AGENTS.md`）。
 - **复核与放行职责**：
   - 施工对话汇报完成后，架构师先执行只读 Git 防泄密核查（0 密钥 / 0 编译产物）、逐行代码审查与独立门禁复测；
-  - 通过后发起真机联动验收，直接读取本机只读脱敏诊断流 `logs/ui_state_snapshot.json` 与 `logs/ui_events.jsonl`（以及 `outputs/captures/` 与进程列表）完成终验，再放行合并 `main` 并同步 `plan/`、`交接/`、`docs/` 与 `README.md`。
+  - 通过后发起真机联动验收，直接读取本机只读脱敏诊断流 `logs/ui_state_snapshot.json` 与 `logs/ui_events.jsonl`（以及 `outputs/captures/` 与进程列表）完成终验，再放行合并 `main` 并同步 `plan/`、`交接/`、`docs/`、`CHANGELOG.md` 与 `README.md`。
 
 ### 2. 施工对话（Implementation Engineer）
 - **职责边界**：
