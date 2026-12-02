@@ -1,0 +1,503 @@
+"""DeskPilot v2.0 Phase 8A Verification Suite: Devices + General Computer-Use Harness + Golden Base.
+
+Automated acceptance gates:
+  Gate 1: DeviceDriver 0..1000 coordinate mapping, effect_mad computation, WindowsDesktopDriver 10 atomic tools
+  Gate 2: Layer 4 GuardrailMiddleware (0-click HUMAN_HANDOFF_GATE, passwordless allow, RED_LIGHT red-box approval & cancel/supersede)
+  Gate 3: ComputerUseAgent native Tool-Calling loop, sliding 2-frame window, stagnant escalation (flash->pro),
+          mid-run Live Steering 2.0 pivot, verified deliverable return, and 4D diagnostic trace (`logs/v2_runs/`)
+  Gate 4: Consolidated Golden Base protections (AutoStart XML, README 9 tokens, CREATE_NO_WINDOW,
+          AgentConfig/update_default_agent, LocalIpcServer auth/redaction, and 0 MB GPU VRAM)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import inspect
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import tomllib
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+from PIL import Image
+from websockets.asyncio.client import connect as ws_connect
+from websockets.exceptions import ConnectionClosed
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from deskpilot.config import (
+    DeepSeekConfig,
+    DeskPilotConfig,
+    FeishuConfig,
+    normalize_agent_name,
+    update_default_agent,
+)
+from deskpilot.core_bridge import CaptureResult, TakeoverState, UIASnapshot, UIElement, WindowEntry
+from deskpilot.devices.app_catalog import AppCatalog
+from deskpilot.devices.base import ObservationFrame, compute_frame_mad, norm_to_pixel
+from deskpilot.devices.windows_desktop import WindowsDesktopDriver
+from deskpilot.gateway_feishu import FeishuGateway
+from deskpilot.guardrails import detect_human_handoff_gate
+from deskpilot.harness.agent_loop import ComputerUseAgent
+from deskpilot.harness.guardrail_middleware import GuardrailMiddleware
+from deskpilot.harness.llm_client import HarnessLLMClient
+from deskpilot.harness.seat_lock import DesktopSeatScheduler
+from deskpilot.ipc_server import LocalIpcServer
+from deskpilot.main import DeskPilotApp, _query_process_vram_mb
+from deskpilot.telemetry import RuntimeEventBus
+
+
+def _make_jpeg(color: tuple[int, int, int], size: tuple[int, int] = (320, 200)) -> bytes:
+    img = Image.new("RGB", size, color)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    return buf.getvalue()
+
+
+def _check_vram_mb() -> int:
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode != 0:
+            return 0
+        pid = os.getpid()
+        for line in proc.stdout.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 2 and parts[0].isdigit() and int(parts[0]) == pid:
+                return int(float(parts[1]))
+    except Exception:
+        pass
+    return 0
+
+
+class _FakeResp:
+    def __init__(self, data: Any = None) -> None:
+        self.code = 0
+        self.msg = "ok"
+        self.data = data
+
+    def success(self) -> bool:
+        return True
+
+
+class _MockFeishuAPI:
+    def __init__(self) -> None:
+        self.sent_messages: list[dict[str, Any]] = []
+        self._seq = 0
+        self.im = SimpleNamespace(
+            v1=SimpleNamespace(
+                image=SimpleNamespace(create=self._create_img),
+                file=SimpleNamespace(create=self._create_file),
+                message=SimpleNamespace(create=self._create_msg, patch=lambda _r: _FakeResp()),
+            )
+        )
+
+    def _create_img(self, _req: Any) -> _FakeResp:
+        self._seq += 1
+        return _FakeResp(data=SimpleNamespace(image_key=f"img_v2_{self._seq}"))
+
+    def _create_file(self, _req: Any) -> _FakeResp:
+        self._seq += 1
+        return _FakeResp(data=SimpleNamespace(file_key=f"file_v2_{self._seq}"))
+
+    def _create_msg(self, req: Any) -> _FakeResp:
+        self._seq += 1
+        rec = {
+            "message_id": f"om_v2_{self._seq}",
+            "msg_type": req.request_body.msg_type,
+            "content": json.loads(req.request_body.content),
+        }
+        self.sent_messages.append(rec)
+        return _FakeResp(data=SimpleNamespace(message_id=rec["message_id"]))
+
+
+# =============================================================================
+# Gate 1: DeviceDriver 0..1000 Mapping, effect_mad & 10 Atomic Tools
+# =============================================================================
+
+async def test_gate1_device_driver_and_coordinates() -> None:
+    jpg_a = _make_jpeg((20, 20, 20))
+    jpg_b = _make_jpeg((235, 235, 235))
+    assert compute_frame_mad(jpg_a, jpg_a) == 0.0
+    assert compute_frame_mad(jpg_a, jpg_b) > 150.0
+
+    # Fullscreen & offset window 0..1000 -> pixel mapping
+    f_full = ObservationFrame(jpg_a, 1920, 1080, 0, 0, "full", 0, "桌面")
+    assert norm_to_pixel(0, 0, f_full) == (0, 0)
+    assert norm_to_pixel(1000, 1000, f_full) == (1919, 1079)
+    assert norm_to_pixel(500, 500, f_full) == (960, 540)
+
+    f_win = ObservationFrame(jpg_a, 800, 600, 100, 200, "window", 77, "Demo")
+    assert norm_to_pixel(500, 500, f_win) == (500, 500)
+
+    ops: list[tuple[str, Any]] = []
+    state = {"frame": jpg_a}
+
+    class _MockCore:
+        def is_human_takeover(self) -> TakeoverState:
+            return TakeoverState(False, "", 0.0, 0)
+
+        def list_windows(self) -> list[WindowEntry]:
+            return [WindowEntry(77, "DemoApp", 10, (100, 200, 900, 800), False, True)]
+
+        def focus_window(self, hwnd: int, wait_settled_ms: int = 0) -> int:
+            ops.append(("focus", hwnd))
+            return 0
+
+        def capture_screen(self, target_hwnd: int = 0, boxes: Any = None, fmt: str = "jpeg", quality: int = 82) -> CaptureResult:
+            if target_hwnd == 77:
+                return CaptureResult(state["frame"], 800, 600, 100, 200, "mock", "jpeg", 0, 1.0)
+            return CaptureResult(state["frame"], 1920, 1080, 0, 0, "mock", "jpeg", 0, 1.0)
+
+        def uia_snapshot(self, hwnd: int = 0, max_elements: int = 120) -> UIASnapshot:
+            return UIASnapshot("DemoApp", hwnd, (100, 200, 900, 800), 2.0, [UIElement(1, "Button", "OK", "", (460, 480, 540, 520))])
+
+        def click(self, x: int, y: int, button: str = "left") -> None:
+            ops.append(("click", (x, y, button)))
+            state["frame"] = jpg_b
+
+        def hotkey(self, keys: list[str], allow_esc: bool = False) -> None:
+            ops.append(("hotkey", keys))
+
+        def key(self, k: str, allow_esc: bool = False) -> None:
+            ops.append(("key", k))
+
+        def paste_text_atomic(self, text: str, restore_clipboard: bool = True) -> None:
+            ops.append(("paste", text))
+
+        def paste_files_atomic(self, paths: list[Path], restore_clipboard: bool = True) -> None:
+            ops.append(("paste_files", [p.name for p in paths]))
+
+    core = _MockCore()
+    sched = DesktopSeatScheduler(core)  # type: ignore[arg-type]
+    driver = WindowsDesktopDriver(core, sched, settle_delay_s=0.0, ps_runner_fn=lambda cmd, t: (0, f"ran:{cmd}", ""))  # type: ignore[arg-type]
+
+    assert len(driver.tool_schemas()) == 10
+    obs_res = await driver.execute_tool("observe_screen", {"scope": "window", "target_hint": "DemoApp"})
+    assert obs_res.ok and obs_res.observation is not None and obs_res.observation.hwnd == 77
+    assert ("focus", 77) in ops
+
+    clk_res = await driver.execute_tool("mouse_click", {"x": 500, "y": 500, "button": "left", "target_desc": "OK"})
+    assert clk_res.ok and clk_res.mapped_px == (500, 500) and (clk_res.effect_mad or 0.0) > 150.0
+
+    bad_hk = await driver.execute_tool("keyboard_hotkey", {"keys": ["win", "r"]})
+    assert not bad_hk.ok and "禁止" in bad_hk.summary
+
+    inp_res = await driver.execute_tool("keyboard_input", {"text": "你好世界", "clear_first": True})
+    assert inp_res.ok and ("paste", "你好世界") in ops
+
+    sh_res = await driver.execute_tool("run_shell", {"command": "Write-Output ok"})
+    assert sh_res.ok and "ran:Write-Output ok" in sh_res.summary
+
+    print("[Gate 1] DeviceDriver 0..1000 mapping, effect_mad & 10 atomic tools -> PASS")
+
+
+# =============================================================================
+# Gate 2: Layer 4 GuardrailMiddleware (0-Click Handoff + Red-Light Approval)
+# =============================================================================
+
+async def test_gate2_guardrail_middleware() -> None:
+    jpg = _make_jpeg((180, 180, 180))
+    cfg = DeskPilotConfig(feishu=FeishuConfig(owner_open_id="ou_v2"))
+    fake_api = _MockFeishuAPI()
+    gw = FeishuGateway(cfg, api_client=fake_api)
+    gw.set_main_loop(asyncio.get_running_loop())
+
+    class _GuardCore:
+        def is_human_takeover(self) -> TakeoverState:
+            return TakeoverState(False, "", 0.0, 0)
+
+        def focus_window(self, hwnd: int, wait_settled_ms: int = 0) -> int:
+            return 0
+
+        def uia_snapshot(self, hwnd: int = 0, max_elements: int = 120) -> UIASnapshot:
+            return UIASnapshot("微信", hwnd, (0, 0, 800, 600), 2.0, [UIElement(1, "Button", "发送", "", (700, 520, 780, 560))])
+
+        def capture_screen(self, target_hwnd: int = 0, boxes: Any = None, fmt: str = "jpeg", quality: int = 82) -> CaptureResult:
+            return CaptureResult(jpg, 800, 600, 0, 0, "mock", "jpeg", 0, 1.0)
+
+    mw = GuardrailMiddleware(_GuardCore(), gw, approval_timeout_s=5.0)  # type: ignore[arg-type]
+
+    # 2a. Password Edit & "请在手机上确认" -> 0-click HUMAN_HANDOFF_GATE
+    obs_pwd = ObservationFrame(jpg, 800, 600, 0, 0, "window", 10, "登录", [UIElement(1, "Edit", "密码", "", (100, 100, 300, 130))])
+    v_pwd = await mw.check_before_tool("r1", 1, "mouse_click", {"x": 500, "y": 500}, obs_pwd, owner_id="ou_v2")
+    assert not v_pwd.allowed and v_pwd.status == "human_handoff"
+
+    # 2b. Coexisting passwordless "进入微信" + "切换账号" -> GREEN_LIGHT allowed
+    obs_pl = ObservationFrame(
+        jpg, 800, 600, 0, 0, "window", 11, "微信",
+        [UIElement(1, "Button", "进入微信", "", (300, 300, 440, 340)), UIElement(2, "Button", "切换账号", "", (300, 360, 440, 390))],
+    )
+    assert detect_human_handoff_gate("微信", obs_pl.uia_elements) is None
+    v_pl = await mw.check_before_tool("r1", 2, "mouse_click", {"x": 450, "y": 530, "target_desc": "进入微信"}, obs_pl, owner_id="ou_v2")
+    assert v_pl.allowed and v_pl.status == "green_light"
+
+    # 2c. RED_LIGHT send button click -> pushes approval card; approve unlocks execution
+    obs_send = ObservationFrame(jpg, 800, 600, 0, 0, "window", 12, "微信", [UIElement(1, "Button", "发送", "", (700, 520, 780, 560))])
+
+    async def _approve_soon() -> None:
+        for _ in range(50):
+            if gw.pending_approval_count > 0:
+                gw.resolve_approval_local("v2-r1-s3", "approve")
+                return
+            await asyncio.sleep(0.02)
+
+    t = asyncio.create_task(_approve_soon())
+    v_send = await mw.check_before_tool("r1", 3, "mouse_click", {"x": 920, "y": 900, "target_desc": "发送"}, obs_send, owner_id="ou_v2")
+    await t
+    assert v_send.allowed and v_send.status == "approved" and len(v_send.red_box_jpeg) > 0
+
+    # 2d. Destructive shell command -> RED_LIGHT cancelled when owner rejects
+    async def _reject_soon() -> None:
+        for _ in range(50):
+            if gw.pending_approval_count > 0:
+                gw.resolve_approval_local("v2-r1-s4", "cancel")
+                return
+            await asyncio.sleep(0.02)
+
+    t2 = asyncio.create_task(_reject_soon())
+    v_sh = await mw.check_before_tool("r1", 4, "run_shell", {"command": "rm -rf /tmp/demo"}, obs_send, owner_id="ou_v2")
+    await t2
+    assert not v_sh.allowed and v_sh.status == "cancelled"
+
+    print("[Gate 2] GuardrailMiddleware: 0_click_handoff=PASS, passwordless_allow=PASS, red_box_approve+cancel=PASS -> PASS")
+
+
+# =============================================================================
+# Gate 3: ComputerUseAgent Loop, Stagnant Escalation, Live Steering & 4D Trace
+# =============================================================================
+
+async def test_gate3_agent_loop_escalation_steering_and_trace() -> None:
+    jpg_still = _make_jpeg((40, 40, 40))
+    jpg_moved = _make_jpeg((220, 220, 220))
+    cfg = DeskPilotConfig(feishu=FeishuConfig(owner_open_id="ou_v2"), deepseek=DeepSeekConfig(api_key="sk-test"))
+    fake_api = _MockFeishuAPI()
+    bus = RuntimeEventBus(max_events=100)
+    gw = FeishuGateway(cfg, api_client=fake_api, event_bus=bus)
+    gw.set_main_loop(asyncio.get_running_loop())
+
+    with tempfile.TemporaryDirectory(prefix="deskpilot_v2_run_") as td:
+        td_path = Path(td)
+        deliv_file = td_path / "report_v2.md"
+
+        class _LoopCore:
+            def __init__(self) -> None:
+                self.cur_jpg = jpg_still
+                self.clicks = 0
+
+            def is_human_takeover(self) -> TakeoverState:
+                return TakeoverState(False, "", 0.0, 0)
+
+            def list_windows(self) -> list[WindowEntry]:
+                return [WindowEntry(99, "陌生软件", 99, (0, 0, 1000, 600), False, True)]
+
+            def capture_screen(self, target_hwnd: int = 0, boxes: Any = None, fmt: str = "jpeg", quality: int = 82) -> CaptureResult:
+                return CaptureResult(self.cur_jpg, 1000, 600, 0, 0, "mock", "jpeg", 0, 1.0)
+
+            def uia_snapshot(self, hwnd: int = 0, max_elements: int = 120) -> UIASnapshot:
+                return UIASnapshot("陌生软件", hwnd, (0, 0, 1000, 600), 2.0, [])
+
+            def click(self, x: int, y: int, button: str = "left") -> None:
+                self.clicks += 1
+                # First 2 clicks produce 0 MAD (stagnant); 3rd click breaks stagnation!
+                if self.clicks >= 3:
+                    self.cur_jpg = jpg_moved
+
+        core = _LoopCore()
+        sched = DesktopSeatScheduler(core)  # type: ignore[arg-type]
+        driver = WindowsDesktopDriver(core, sched, settle_delay_s=0.0)  # type: ignore[arg-type]
+        mw = GuardrailMiddleware(core, gw)  # type: ignore[arg-type]
+
+        seen_tiers: list[str] = []
+        seen_image_counts: list[int] = []
+        seen_steering_prompts: list[str] = []
+
+        class _ScriptedOpenAI:
+            def __init__(self) -> None:
+                self.step = 0
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+            async def _create(self, **kwargs: Any) -> Any:
+                self.step += 1
+                model = kwargs["model"]
+                seen_tiers.append("pro" if "pro" in model else "flash")
+                # Count image_url blocks across all messages (MUST NEVER exceed 2!)
+                img_cnt = 0
+                full_text = ""
+                for m in kwargs["messages"]:
+                    c = m.get("content")
+                    if isinstance(c, str):
+                        full_text += c + "\n"
+                    elif isinstance(c, list):
+                        for part in c:
+                            if isinstance(part, dict) and part.get("type") == "image_url":
+                                img_cnt += 1
+                            elif isinstance(part, dict) and part.get("type") == "text":
+                                full_text += str(part.get("text", "")) + "\n"
+                seen_image_counts.append(img_cnt)
+                seen_steering_prompts.append(full_text)
+
+                if self.step == 1:
+                    tc = SimpleNamespace(id="c1", function=SimpleNamespace(name="mouse_click", arguments=json.dumps({"x": 400, "y": 400, "target_desc": "按钮A"})))
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="尝试点击A", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=100, completion_tokens=20))
+                if self.step == 2:
+                    tc = SimpleNamespace(id="c2", function=SimpleNamespace(name="mouse_click", arguments=json.dumps({"x": 410, "y": 410, "target_desc": "按钮A重试"})))
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="再点一次A", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=110, completion_tokens=20))
+                if self.step == 3:
+                    # Stagnant 2 steps -> MUST be escalated to pro! Inject Live Steering right after step 3!
+                    agent.inject_steering("改成输出 Markdown 报告 report_v2.md")
+                    tc = SimpleNamespace(id="c3", function=SimpleNamespace(name="mouse_click", arguments=json.dumps({"x": 700, "y": 500, "target_desc": "换入口B"})))
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="升级pro换入口B破局", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=130, completion_tokens=30))
+                # Step 4: received live steering -> writes real deliverable and finishes!
+                deliv_file.write_text("# DeskPilot v2 Report\n已按最新纠偏生成。", encoding="utf-8")
+                tc = SimpleNamespace(
+                    id="c4",
+                    function=SimpleNamespace(
+                        name="finish",
+                        arguments=json.dumps({"summary": "已按中途修改生成 Markdown 报告", "deliverable_paths": [str(deliv_file)]}),
+                    ),
+                )
+                return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="完成并回传", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=120, completion_tokens=25))
+
+        llm = HarnessLLMClient(cfg.deepseek, client=_ScriptedOpenAI(), event_bus=bus)
+        agent = ComputerUseAgent(
+            driver,
+            llm,
+            mw,
+            gateway=gw,
+            event_bus=bus,
+            deliverables_root=td_path / "deliverables",
+            logs_root=td_path / "logs",
+            max_steps=8,
+        )
+
+        res = await agent.run("用陌生软件导出一个文件", owner_id="ou_v2", default_agent="antigravity")
+        assert res.ok and res.status == "finished", f"Expected finished, got {res}"
+        assert seen_tiers == ["flash", "flash", "pro", "pro"], f"Expected flash,flash,pro(stagnant),pro(steering), got {seen_tiers}"
+        assert max(seen_image_counts) <= 2, f"Sliding 2-frame window violated: {seen_image_counts}"
+        assert "改成输出 Markdown 报告 report_v2.md" in seen_steering_prompts[3]
+        assert res.deliverables == [deliv_file]
+        assert any(m["msg_type"] == "file" for m in fake_api.sent_messages), "Verified deliverable MUST be sent to Feishu!"
+
+        # Verify 4D diagnostic trace files
+        assert res.trace_dir is not None
+        assert (res.trace_dir / "trace.jsonl").is_file()
+        assert (res.trace_dir / "summary.json").is_file()
+        assert (res.trace_dir / "step_01.jpg").is_file()
+        assert (res.trace_dir / "step_01_click.jpg").is_file()
+        summary = json.loads((res.trace_dir / "summary.json").read_text(encoding="utf-8"))
+        assert summary["flash_calls"] == 2 and summary["pro_calls"] == 2 and summary["steering_count"] == 1
+
+    print("[Gate 3] ComputerUseAgent: 2-frame_window+stagnant->pro+live_steering+deliverable+4D_trace -> PASS")
+
+
+# =============================================================================
+# Gate 4: Consolidated Golden Base Protections & 0 MB GPU VRAM
+# =============================================================================
+
+async def test_gate4_golden_base_protections() -> None:
+    # 4a. AutoStart XML & PS5.1 hygiene
+    ps_script = REPO_ROOT / "scripts" / "Register-AutoStart.ps1"
+    assert ps_script.is_file() and "&&" not in ps_script.read_text(encoding="utf-8")
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_script), "-Action", "DryRun"],
+        capture_output=True, text=True, encoding="utf-8", timeout=15,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert proc.returncode == 0, proc.stderr
+    root = ET.fromstring(proc.stdout.strip())
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    assert root.findtext("t:Principals/t:Principal/t:LogonType", default="", namespaces=ns) == "InteractiveToken"
+    assert root.findtext("t:Principals/t:Principal/t:RunLevel", default="", namespaces=ns) == "HighestAvailable"
+    assert root.findtext("t:Settings/t:ExecutionTimeLimit", default="", namespaces=ns) == "PT0S"
+    assert root.findtext("t:Settings/t:DisallowStartIfOnBatteries", default="", namespaces=ns) == "false"
+    assert root.findtext("t:Settings/t:RestartOnFailure/t:Count", default="", namespaces=ns) == "3"
+    assert root.findtext("t:Actions/t:Exec/t:Command", default="", namespaces=ns).lower().endswith("deskpilot.exe")
+    assert "--start-minimized" in root.findtext("t:Actions/t:Exec/t:Arguments", default="", namespaces=ns)
+
+    # 4b. README.md 9 required tokens
+    rd = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    for tok in (
+        "im:message.p2p_msg:readonly", "im.message.receive_v1", "card.action.trigger",
+        "Start-DeskPilot.cmd", "Run-Host-Check.cmd", "Register-AutoStart.ps1",
+        "owner_open_id", "从不", "0 MB",
+    ):
+        assert tok in rd, f"README.md missing token: {tok}"
+
+    # 4c. CREATE_NO_WINDOW in _query_process_vram_mb + AgentConfig surgical write
+    assert "CREATE_NO_WINDOW" in inspect.getsource(_query_process_vram_mb)
+    assert normalize_agent_name("agy") == "antigravity"
+    assert normalize_agent_name("gpt") == "chatgpt_desktop"
+    with tempfile.TemporaryDirectory(prefix="deskpilot_v2_base_") as td:
+        cfg_file = Path(td) / "config.toml"
+        cfg_file.write_text(
+            '[feishu]\napp_id = "cli_keep"\napp_secret = "sec_keep"\n\n[deepseek]\napi_key = "sk-keep-999"\n',
+            encoding="utf-8",
+        )
+        update_default_agent(cfg_file, "chatgpt")
+        parsed = tomllib.loads(cfg_file.read_text(encoding="utf-8"))
+        assert parsed["agent"]["default_agent"] == "chatgpt_desktop"
+        assert parsed["deepseek"]["api_key"] == "sk-keep-999"
+
+        # 4d. LocalIpcServer auth 4001 + snapshot + redaction
+        bus = RuntimeEventBus(max_events=50)
+        cfg = DeskPilotConfig(feishu=FeishuConfig(app_id="", app_secret="", owner_open_id=""), deepseek=DeepSeekConfig(api_key="sk-secret-abc"))
+        app = DeskPilotApp(cfg, event_bus=bus)
+        logs_dir = Path(td) / "logs"
+        ipc = LocalIpcServer(app, bus, host="127.0.0.1", port=0, config_path=cfg_file, logs_dir=logs_dir)
+        port = await ipc.start()
+        try:
+            rejected = False
+            try:
+                async with ws_connect(f"ws://127.0.0.1:{port}/?token=wrong") as ws:
+                    await ws.recv()
+            except ConnectionClosed as exc:
+                rejected = exc.code == 4001
+            assert rejected, "Wrong IPC token MUST be rejected with 4001!"
+
+            async with ws_connect(f"ws://127.0.0.1:{port}/?token={ipc.auth_token}") as ws:
+                await ws.send(json.dumps({"type": "cmd", "id": "1", "method": "get_snapshot", "params": {}}))
+                raw = await asyncio.wait_for(ws.recv(), timeout=3.0)
+                resp = json.loads(raw)
+                assert resp["ok"] and "sk-secret-abc" not in raw
+            snap_disk = (logs_dir / "ui_state_snapshot.json").read_text(encoding="utf-8")
+            assert "sk-secret-abc" not in snap_disk
+        finally:
+            await ipc.stop()
+
+    assert importlib.util.find_spec("torch") is None
+    vram_mb = _check_vram_mb()
+    assert vram_mb == 0, f"Expected 0 MB GPU VRAM, got {vram_mb} MB!"
+    print(f"[Gate 4] Golden Base (AutoStart+README9+CREATE_NO_WINDOW+AgentConfig+IPC4001+Redaction), gpu_vram={vram_mb} MB -> PASS")
+
+
+async def _run_all() -> int:
+    print("=" * 76)
+    print("DeskPilot v2.0 Phase 8A: Devices + Computer-Use Harness Verification Suite")
+    print("=" * 76)
+    await test_gate1_device_driver_and_coordinates()
+    await test_gate2_guardrail_middleware()
+    await test_gate3_agent_loop_escalation_steering_and_trace()
+    await test_gate4_golden_base_protections()
+    print("=" * 76)
+    print("ALL DESKPILOT v2.0 PHASE 8A GATES PASSED (4/4)!")
+    print("=" * 76)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(asyncio.run(_run_all()))

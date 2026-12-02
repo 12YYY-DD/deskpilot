@@ -1,7 +1,7 @@
 # DeskPilot v2.0 架构演进计划：面向电子设备的通用专家系统
 
-> **文档状态**：`规划评审中（待主人拍板末尾 3 项决策后启动 Phase 8A）`
-> **最后更新**：2026-12-02（基于 `v0.8.1-live-steer` / `f7810de` 基线）
+> **文档状态**：`Phase 8A 启动中（Step 0 已完成封板，3 项关键决策已获主人拍板确认）`
+> **最后更新**：2026-12-02（基于 `main` `cf91be6` / `v0.8.1-live-steer` 稳定基线）
 > **归属目录**：`E:\deskpilot\plan\`（遵循 `docs/WORKFLOW.md`：所有计划文档统一存放于仓库 `plan/` 并随推进持续更新，绝不写入 C 盘）
 
 > **北极星目标**：以极简、高可靠的 **Computer-Use Harness** 为依托，向上长出具备感知、反思与经验积累能力的**「自我体系（Self-System）」**，向下抽象出可扩展的**「控制物件体系（Device & Object Control System）」**，让 DeskPilot 像真人一样自然操作任意软件与电子设备，并在日常使用中自动沉淀经验、最终反哺微调属于自己的专属视觉小模型（`A -> B -> C` 数据飞轮）。
@@ -106,15 +106,15 @@ flowchart TB
 
 | 阶段 | 状态 | 目标与交付物 | 验收靶子 |
 | --- | --- | --- | --- |
-| **Step 0 (`v0.8.2` 封板)** | `[ ] 待执行` | 修完 Win11 深色模式下托盘右键菜单白底（`Fusion` + 浅色 `QPalette`）+ 推送文档与工作流规范至 `origin/main` | 托盘右键清晰白底深字，工作区 clean |
-| **Phase 8A (`v2.0.0-alpha`)** | `[ ] 待拍板启动` | 切分支 `feat/v2-expert-harness`，退役旧规则状态机，上线 `devices/` + `harness/` + `test_phase8a_harness.py` | 全程 0 专用脚本跑通：微信免密发 DeskPilot 截屏 + Edge 搜图保存 + 陌生软件操作并中途飞书纠偏 |
-| **Phase 8B (`v2.1.0-self-system`)** | `[ ] 待排期` | 上线 `self_system/skill_memory.py` + `trajectory_recorder.py` + Qt6 经验库/轨迹采集开关 | 陌生软件纠偏 1 次后自动沉淀 Skill，二次零纠偏一次通过，产出标准 SFT + DPO 数据 |
+| **Step 0 (`v0.8.2` 封板)** | `[x] 已完成 (cf91be6)` | 修完 Win11 深色模式下托盘右键菜单白底（`Fusion` + 浅色 `QPalette`）+ 推送文档与工作流规范至 `origin/main` | 托盘右键清晰白底深字，工作区 clean |
+| **Phase 8A (`v2.0.0-alpha`)** | `[~] 施工启动中` | 切分支 `feat/v2-expert-harness`，彻底删除旧规则状态机，上线 `devices/` + `harness/` + 每步四维诊断追踪（`logs/v2_runs/`）+ `tests/test_v2_expert_harness.py` | **核心真机实验**：临时挑一个从未写过适配器的陌生 Windows 软件，下达有明确产物的任务、执行中途在飞书改一次要求，验收找入口/判生效/接纠偏/交真实产物，并定位真实短板（感知/决策/记忆/执行） |
+| **Phase 8B (`v2.1.0-self-system`)** | `[ ] 待 8A 真机诊断后排期` | 上线 `self_system/skill_memory.py` + `trajectory_recorder.py` + Qt6 经验库/轨迹采集开关 | 陌生软件纠偏 1 次后自动沉淀 Skill，二次零纠偏一次通过，产出标准 SFT + DPO 数据 |
 | **Phase 9 (`v2.2.0-own-model`)** | `[ ] 远期` | 用积累的 300-1,000 条个人脱敏轨迹 + DPO 对微调 `UI-TARS-1.5-7B` / `Qwen2.5-VL-7B`，并可扩展第二控制物件（如安卓 ADB） | 自训模型无缝接入 `[gui_model]`（云端 0 MB 或本地按需释放） |
 
 ---
 
-## 五、待主人拍板的 3 项关键决策
+## 五、已拍板的 3 项决策记录（2026-12-02 锁定）
 
-1. **旧代码清理方式**：在 `feat/v2-expert-harness` 上直接干净删除旧规则模块（依靠 `v0.8.1-live-steer` 标签随时回退），还是暂移 `legacy/` 目录？
-2. **执行模型**：复杂连贯指令（如「打开微信 -> 截 DeskPilot -> 发给他」）改为由单个 `ComputerUseAgent` 连贯完成，长程编码/写作通过 `delegate_agent` 后台委派，是否认可？
-3. **开工顺序**：先让施工对话把 **Step 0（托盘白底菜单 + 本次文档与工作流推送）** 落袋，再正式启动 **Phase 8A**？
+1. **旧代码彻底清理**：在 `feat/v2-expert-harness` 上直接删除旧规则模块（`im_messenger.py`、`domain_executors.py`、`stage_runner.py`、`blackboard.py`、`scheduler.py` 及旧适配器），仅保留前后端核心处理逻辑与物理器官（`native/`、`desktop_qt/`、`gateway_feishu.py`、`asr_local.py`、`ipc_server.py`、`telemetry.py`、`config.py`、`core_bridge.py`、瘦身后的 `guardrails.py`）。
+2. **首次核心目标与诊断验收标准**：先打造「能在 Windows 上独立完成陌生任务的操作者」，通过**临时选陌生软件 + 明确产物任务 + 中途改要求 + 交回真实产物**的真机实验，配合每步四维诊断记录（`观察/决策/记忆/执行生效 MAD`），精准暴露真实短板以指导下一批示范采集与自训学习。
+3. **开工顺序**：Step 0 已完成（`fa8d4f2` + `cf91be6`），现直接启动 **Phase 8A**。
