@@ -6,6 +6,7 @@ from deskpilot.devices.base import (
     ObservationFrame,
     ToolExecResult,
     compute_frame_mad,
+    format_uia_brief,
     norm_to_pixel,
 )
 from deskpilot.devices.windows_desktop import WindowsDesktopDriver, run_powershell_utf8
@@ -18,6 +19,7 @@ __all__ = [
     "ToolExecResult",
     "WindowsDesktopDriver",
     "compute_frame_mad",
+    "format_uia_brief",
     "launch_target_nonblocking",
     "norm_to_pixel",
     "run_powershell_utf8",

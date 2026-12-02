@@ -21,6 +21,7 @@ from deskpilot.devices.base import (
     ObservationFrame,
     ToolExecResult,
     compute_frame_mad,
+    format_uia_brief as _format_uia_brief,
     norm_to_pixel,
 )
 from deskpilot.harness.seat_lock import DesktopSeatScheduler
@@ -74,23 +75,6 @@ def _compact_uia_elements(elements: Sequence[UIElement], limit: int = 80) -> lis
     tail_slots = limit - len(head)
     selected_tail = tail_important[-tail_slots:] if tail_slots > 0 else []
     return head + selected_tail
-
-
-def _format_uia_brief(elements: Sequence[UIElement], frame: ObservationFrame, limit: int = 45) -> str:
-    if not elements:
-        return "(无可见 UIA 控件，请直接依据截图 0..1000 坐标操作)"
-    w = max(1, frame.width)
-    h = max(1, frame.height)
-    lines: list[str] = []
-    for el in elements[:limit]:
-        cx, cy = el.center
-        nx = max(0, min(1000, int(round(((cx - frame.origin_x) / w) * 1000))))
-        ny = max(0, min(1000, int(round(((cy - frame.origin_y) / h) * 1000))))
-        name = (el.name or "").strip().replace("\n", " ")[:48]
-        val = (el.value or "").strip().replace("\n", " ")[:32]
-        val_part = f" val={val!r}" if val else ""
-        lines.append(f"[{el.role}] {name!r}{val_part} @({nx},{ny})")
-    return "\n".join(lines)
 
 
 class WindowsDesktopDriver(DeviceDriver):

@@ -274,7 +274,31 @@ async def test_gate2_guardrail_middleware() -> None:
     await t2
     assert not v_sh.allowed and v_sh.status == "cancelled"
 
-    print("[Gate 2] GuardrailMiddleware: 0_click_handoff=PASS, passwordless_allow=PASS, red_box_approve+cancel=PASS -> PASS")
+    # 2e. Surface-aware Enter check: Notepad press_enter=True -> GREEN_LIGHT; WeChat press_enter=True -> RED_LIGHT!
+    obs_notepad = ObservationFrame(
+        jpg, 800, 600, 0, 0, "window", 13, "无标题 - 记事本",
+        [UIElement(1, "Edit", "文本编辑器", "", (10, 40, 790, 580))],
+    )
+    v_np_enter = await mw.check_before_tool(
+        "r1", 5, "keyboard_input", {"text": "hello", "press_enter": True}, obs_notepad, owner_id="ou_v2"
+    )
+    assert v_np_enter.allowed and v_np_enter.status == "green_light", f"Notepad Enter should be green_light, got {v_np_enter}"
+
+    async def _reject_wx_enter() -> None:
+        for _ in range(50):
+            if gw.pending_approval_count > 0:
+                gw.resolve_approval_local("v2-r1-s6", "cancel")
+                return
+            await asyncio.sleep(0.02)
+
+    t3 = asyncio.create_task(_reject_wx_enter())
+    v_wx_enter = await mw.check_before_tool(
+        "r1", 6, "keyboard_input", {"text": "hello", "press_enter": True}, obs_send, owner_id="ou_v2"
+    )
+    await t3
+    assert not v_wx_enter.allowed and v_wx_enter.status == "cancelled", f"WeChat Enter MUST require RED_LIGHT approval, got {v_wx_enter}"
+
+    print("[Gate 2] GuardrailMiddleware: 0_click_handoff=PASS, passwordless_allow=PASS, surface_enter(notepad=green,wechat=red)=PASS -> PASS")
 
 
 # =============================================================================
@@ -309,7 +333,13 @@ async def test_gate3_agent_loop_escalation_steering_and_trace() -> None:
                 return CaptureResult(self.cur_jpg, 1000, 600, 0, 0, "mock", "jpeg", 0, 1.0)
 
             def uia_snapshot(self, hwnd: int = 0, max_elements: int = 120) -> UIASnapshot:
-                return UIASnapshot("陌生软件", hwnd, (0, 0, 1000, 600), 2.0, [])
+                return UIASnapshot(
+                    "陌生软件",
+                    hwnd,
+                    (0, 0, 1000, 600),
+                    2.0,
+                    [UIElement(1, "Button", "导出报告", "", (650, 480, 750, 520))],
+                )
 
             def click(self, x: int, y: int, button: str = "left") -> None:
                 self.clicks += 1
@@ -317,9 +347,10 @@ async def test_gate3_agent_loop_escalation_steering_and_trace() -> None:
                 if self.clicks >= 3:
                     self.cur_jpg = jpg_moved
 
+        long_stdout = ("A" * 300) + "_MARKER_END_350"
         core = _LoopCore()
         sched = DesktopSeatScheduler(core)  # type: ignore[arg-type]
-        driver = WindowsDesktopDriver(core, sched, settle_delay_s=0.0)  # type: ignore[arg-type]
+        driver = WindowsDesktopDriver(core, sched, settle_delay_s=0.0, ps_runner_fn=lambda cmd, t: (0, long_stdout, ""))  # type: ignore[arg-type]
         mw = GuardrailMiddleware(core, gw)  # type: ignore[arg-type]
 
         seen_tiers: list[str] = []
@@ -358,14 +389,18 @@ async def test_gate3_agent_loop_escalation_steering_and_trace() -> None:
                     tc = SimpleNamespace(id="c2", function=SimpleNamespace(name="mouse_click", arguments=json.dumps({"x": 410, "y": 410, "target_desc": "按钮A重试"})))
                     return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="再点一次A", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=110, completion_tokens=20))
                 if self.step == 3:
-                    # Stagnant 2 steps -> MUST be escalated to pro! Inject Live Steering right after step 3!
-                    agent.inject_steering("改成输出 Markdown 报告 report_v2.md")
+                    # Stagnant 2 steps -> MUST be escalated to pro! Break stagnation with click, then run_shell in step 4
                     tc = SimpleNamespace(id="c3", function=SimpleNamespace(name="mouse_click", arguments=json.dumps({"x": 700, "y": 500, "target_desc": "换入口B"})))
                     return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="升级pro换入口B破局", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=130, completion_tokens=30))
-                # Step 4: received live steering -> writes real deliverable and finishes!
+                if self.step == 4:
+                    # Unstuck -> back to flash; run_shell returns >300 chars stdout + inject Live Steering for step 5!
+                    agent.inject_steering("改成输出 Markdown 报告 report_v2.md")
+                    tc = SimpleNamespace(id="c4", function=SimpleNamespace(name="run_shell", arguments=json.dumps({"command": "Get-ChildItem", "reason": "检查目录"})))
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="检查目录", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=115, completion_tokens=20))
+                # Step 5: received live steering (escalated to pro) + sees full >300-char stdout -> finish!
                 deliv_file.write_text("# DeskPilot v2 Report\n已按最新纠偏生成。", encoding="utf-8")
                 tc = SimpleNamespace(
-                    id="c4",
+                    id="c5",
                     function=SimpleNamespace(
                         name="finish",
                         arguments=json.dumps({"summary": "已按中途修改生成 Markdown 报告", "deliverable_paths": [str(deliv_file)]}),
@@ -387,9 +422,11 @@ async def test_gate3_agent_loop_escalation_steering_and_trace() -> None:
 
         res = await agent.run("用陌生软件导出一个文件", owner_id="ou_v2", default_agent="antigravity")
         assert res.ok and res.status == "finished", f"Expected finished, got {res}"
-        assert seen_tiers == ["flash", "flash", "pro", "pro"], f"Expected flash,flash,pro(stagnant),pro(steering), got {seen_tiers}"
+        assert seen_tiers == ["flash", "flash", "pro", "flash", "pro"], f"Expected flash,flash,pro,flash,pro, got {seen_tiers}"
         assert max(seen_image_counts) <= 2, f"Sliding 2-frame window violated: {seen_image_counts}"
-        assert "改成输出 Markdown 报告 report_v2.md" in seen_steering_prompts[3]
+        assert "@(700,833)" in seen_steering_prompts[0], f"Step 1 prompt MUST include UIA normalized @(nx,ny) coords! got: {seen_steering_prompts[0][:400]}"
+        assert "_MARKER_END_350" in seen_steering_prompts[4], "Previous step >220-char run_shell stdout MUST be preserved!"
+        assert "改成输出 Markdown 报告 report_v2.md" in seen_steering_prompts[4]
         assert res.deliverables == [deliv_file]
         assert any(m["msg_type"] == "file" for m in fake_api.sent_messages), "Verified deliverable MUST be sent to Feishu!"
 
@@ -400,7 +437,7 @@ async def test_gate3_agent_loop_escalation_steering_and_trace() -> None:
         assert (res.trace_dir / "step_01.jpg").is_file()
         assert (res.trace_dir / "step_01_click.jpg").is_file()
         summary = json.loads((res.trace_dir / "summary.json").read_text(encoding="utf-8"))
-        assert summary["flash_calls"] == 2 and summary["pro_calls"] == 2 and summary["steering_count"] == 1
+        assert summary["flash_calls"] == 3 and summary["pro_calls"] == 2 and summary["steering_count"] == 1
 
     print("[Gate 3] ComputerUseAgent: 2-frame_window+stagnant->pro+live_steering+deliverable+4D_trace -> PASS")
 

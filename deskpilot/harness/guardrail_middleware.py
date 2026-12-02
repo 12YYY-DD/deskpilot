@@ -34,6 +34,37 @@ _PHYSICAL_TOOLS: frozenset[str] = frozenset(
     {"mouse_click", "mouse_drag", "mouse_scroll", "keyboard_input", "paste_files", "keyboard_hotkey"}
 )
 
+_MESSAGING_OR_SUBMIT_MARKERS: tuple[str, ...] = (
+    "微信",
+    "wechat",
+    "qq",
+    "飞书",
+    "lark",
+    "钉钉",
+    "mail",
+    "邮件",
+    "chatgpt",
+    "claude",
+    "发送",
+    "提交",
+    "发布",
+)
+
+
+def _is_messaging_or_submit_surface(obs: ObservationFrame | None) -> bool:
+    """Return True only when the active surface is a messaging, mail, AI-chat, or form-submit window."""
+    if obs is None:
+        return False
+    texts = [obs.window_title or ""]
+    for el in obs.uia_elements:
+        if el.name:
+            texts.append(el.name)
+    for raw in texts:
+        low = raw.lower()
+        if any(m in low for m in _MESSAGING_OR_SUBMIT_MARKERS):
+            return True
+    return False
+
 
 @dataclass(slots=True)
 class MiddlewareVerdict:
@@ -132,8 +163,8 @@ class GuardrailMiddleware:
 
         elif tool_name == "keyboard_input" and bool(args.get("press_enter", False)):
             action_dict = {"type": "key", "key": "enter"}
-            in_chat_or_form = True
-            action_intent = "输入并按回车提交"
+            in_chat_or_form = _is_messaging_or_submit_surface(obs)
+            action_intent = "输入并按回车提交" if in_chat_or_form else "输入并按回车"
             if obs is not None and args.get("x") is not None and args.get("y") is not None:
                 px, py = norm_to_pixel(float(args["x"]), float(args["y"]), obs)
                 virtual_box = _make_virtual_click_element(px, py, "回车提交")
@@ -141,7 +172,7 @@ class GuardrailMiddleware:
         elif tool_name == "keyboard_hotkey":
             keys = [str(k).strip().lower() for k in (args.get("keys") or []) if str(k).strip()]
             action_dict = {"type": "hotkey", "keys": keys}
-            in_chat_or_form = True
+            in_chat_or_form = _is_messaging_or_submit_surface(obs)
             action_intent = f"发送快捷键 {'+'.join(keys)}"
 
         elif tool_name == "run_shell":

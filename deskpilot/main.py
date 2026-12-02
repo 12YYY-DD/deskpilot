@@ -325,13 +325,31 @@ class DeskPilotApp:
                     await asyncio.to_thread(self.core.reset_human_takeover)
                 except Exception:
                     pass
-            res = await agent.run(
-                goal,
-                owner_id=(owner_id if can_send_feishu else ""),
-                default_agent=self.config.agent.default_agent,
-                recent_history=self.history.format_history(),
-                initial_files=initial_files,
-            )
+            try:
+                res = await agent.run(
+                    goal,
+                    owner_id=(owner_id if can_send_feishu else ""),
+                    default_agent=self.config.agent.default_agent,
+                    recent_history=self.history.format_history(),
+                    initial_files=initial_files,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception("[DeskPilotApp] ComputerUseAgent crashed unexpectedly: %s", exc)
+                self.history.add_turn(goal, f"[error] {exc}")
+                await self._reply(
+                    owner_id,
+                    f"❌ 专家循环执行异常：{exc}",
+                    can_send_feishu=can_send_feishu,
+                )
+                return AgentRunResult(
+                    ok=False,
+                    status="error",
+                    run_id="crashed",
+                    summary=str(exc),
+                )
+
             self.history.add_turn(
                 goal,
                 f"[{res.status}] {res.summary}",

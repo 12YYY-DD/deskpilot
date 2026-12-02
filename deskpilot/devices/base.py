@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Sequence
 
 from PIL import Image, ImageChops, ImageStat
 
@@ -59,6 +59,24 @@ def compute_frame_mad(prev_jpeg: bytes, cur_jpeg: bytes) -> float:
             return float(ImageStat.Stat(diff).mean[0])
     except Exception:
         return 255.0
+
+
+def format_uia_brief(elements: Sequence[UIElement], frame: ObservationFrame, limit: int = 40) -> str:
+    """Format compact UIA control summaries with unified 0..1000 normalized `@(nx,ny)` coordinates."""
+    if not elements:
+        return "(无可见 UIA 控件，请直接依据截图 0..1000 坐标操作)"
+    w = max(1, int(frame.width))
+    h = max(1, int(frame.height))
+    lines: list[str] = []
+    for el in elements[:limit]:
+        cx, cy = el.center
+        nx = max(0, min(1000, int(round(((cx - frame.origin_x) / w) * 1000))))
+        ny = max(0, min(1000, int(round(((cy - frame.origin_y) / h) * 1000))))
+        name = (el.name or "").strip().replace("\n", " ")[:48]
+        val = (el.value or "").strip().replace("\n", " ")[:32]
+        val_part = f" val={val!r}" if val else ""
+        lines.append(f"[{el.role}] {name!r}{val_part} @({nx},{ny})")
+    return "\n".join(lines)
 
 
 class DeviceDriver(ABC):

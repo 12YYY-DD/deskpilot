@@ -165,7 +165,7 @@ class HarnessLLMClient:
             "messages": sanitized_msgs,
             "tools": tools,
             "tool_choice": "auto",
-            "max_tokens": 1024 if is_pro else 512,
+            "max_tokens": 4096 if is_pro else 1024,
         }
         if not is_pro:
             kwargs["temperature"] = 0.1
@@ -182,20 +182,33 @@ class HarnessLLMClient:
             if any(k in err_low for k in ("tools", "tool_choice", "function", "extra_body", "thinking")):
                 logger.warning("[HarnessLLM] Native tools/extra_body rejected (%s); retrying JSON fallback.", exc)
                 used_fallback = True
+                tool_lines: list[str] = []
+                for t in tools:
+                    fn = t.get("function") if isinstance(t, dict) else None
+                    if not isinstance(fn, dict):
+                        continue
+                    fname = str(fn.get("name") or "")
+                    params_obj = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
+                    req = params_obj.get("required") or []
+                    props = list((params_obj.get("properties") or {}).keys())
+                    req_s = f"必填={req}" if req else "无必填"
+                    tool_lines.append(f"- {fname}({', '.join(props)}) [{req_s}]")
+                tool_catalog_txt = "\n".join(tool_lines)
                 fb_msgs = list(sanitized_msgs)
                 fb_msgs.append(
                     {
                         "role": "system",
                         "content": (
                             "当前接口不支持原生 tools 参数，请严格输出单个 JSON 对象："
-                            '{"thought":"简短思考","tool":"工具名","args":{...}}'
+                            '{"thought":"简短思考","tool":"工具名","args":{...}}\n'
+                            f"可用工具清单：\n{tool_catalog_txt}"
                         ),
                     }
                 )
                 fb_kwargs: dict[str, Any] = {
                     "model": model,
                     "messages": fb_msgs,
-                    "max_tokens": 1024 if is_pro else 512,
+                    "max_tokens": 4096 if is_pro else 1024,
                 }
                 if not is_pro:
                     fb_kwargs["temperature"] = 0.1

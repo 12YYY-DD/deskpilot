@@ -30,7 +30,7 @@ from uuid import uuid4
 
 from PIL import Image, ImageDraw
 
-from deskpilot.devices.base import DeviceDriver, ObservationFrame, ToolExecResult
+from deskpilot.devices.base import DeviceDriver, ObservationFrame, ToolExecResult, format_uia_brief
 from deskpilot.harness.guardrail_middleware import GuardrailMiddleware
 from deskpilot.harness.llm_client import HarnessLLMClient, compress_image_to_data_url
 
@@ -241,7 +241,7 @@ class ComputerUseAgent:
             for d in digests[:-1]:
                 mad_s = f"mad={d.effect_mad}" if d.effect_mad is not None else "mad=n/a"
                 older_lines.append(
-                    f"Step {d.step}: {d.tool}({d.args_brief}) -> {'OK' if d.ok else 'ERR'} ({mad_s}) | {d.result_brief}"
+                    f"Step {d.step}: {d.tool}({d.args_brief}) -> {'OK' if d.ok else 'ERR'} ({mad_s}) | {d.result_brief[:200]}"
                 )
             messages.append(
                 {
@@ -268,9 +268,11 @@ class ComputerUseAgent:
                     prev_content.append({"type": "image_url", "image_url": {"url": url_prev}})
             messages.append({"role": "user", "content": prev_content})
 
+        uia_brief = format_uia_brief(current_obs.uia_elements, current_obs, limit=40)
         cur_text = (
             f"【当前最新画面】scope={current_obs.scope} | 窗口={current_obs.window_title} | "
-            f"分辨率={current_obs.width}x{current_obs.height} | UIA控件数={len(current_obs.uia_elements)}"
+            f"分辨率={current_obs.width}x{current_obs.height} | UIA控件数={len(current_obs.uia_elements)}\n"
+            f"【当前可见 UIA 控件及归一化坐标】\n{uia_brief}"
         )
         if fresh_steerings:
             cur_text += (
@@ -620,7 +622,7 @@ class ComputerUseAgent:
                         args_brief=json.dumps(targs, ensure_ascii=False)[:80],
                         ok=res.ok,
                         effect_mad=res.effect_mad,
-                        result_brief=res.summary[:220],
+                        result_brief=res.summary[:1400],
                         jpeg_bytes=prev_obs.jpeg_bytes,
                     )
                 )
