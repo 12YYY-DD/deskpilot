@@ -109,6 +109,11 @@ void MainWindow::buildUi() {
     titleLay->addWidget(m_titleAgentBadge);
     titleLay->addStretch(1);
 
+    auto* btnTray = new QPushButton(QStringLiteral("后台托盘"), m_titleBar);
+    btnTray->setObjectName(QStringLiteral("WinCtrlBtn"));
+    btnTray->setToolTip(QStringLiteral("隐藏窗口至系统托盘继续后台值守"));
+    connect(btnTray, &QPushButton::clicked, this, &MainWindow::onMinimizeToTrayClicked);
+
     auto* btnMin = new QPushButton(QStringLiteral("—"), m_titleBar);
     btnMin->setObjectName(QStringLiteral("WinCtrlBtn"));
     connect(btnMin, &QPushButton::clicked, this, &QWidget::showMinimized);
@@ -129,6 +134,7 @@ void MainWindow::buildUi() {
     btnClose->setObjectName(QStringLiteral("WinCloseBtn"));
     connect(btnClose, &QPushButton::clicked, this, &QWidget::close);
 
+    titleLay->addWidget(btnTray);
     titleLay->addWidget(btnMin);
     titleLay->addWidget(m_btnMaxRestore);
     titleLay->addWidget(btnClose);
@@ -405,7 +411,7 @@ void MainWindow::buildUi() {
     // -------------------------------------------------------------------------
     // 4. Bottom Status Bar
     // -------------------------------------------------------------------------
-    m_statusLabel = new QLabel(QStringLiteral("就绪 | 点击关闭将最小化至系统托盘继续后台值守"), root);
+    m_statusLabel = new QLabel(QStringLiteral("就绪 | 点击右上角 ✕ 将彻底退出（需后台常驻请点标题栏「后台托盘」）"), root);
     m_statusLabel->setObjectName(QStringLiteral("StatusBarLabel"));
     rootLayout->addWidget(m_statusLabel);
 }
@@ -440,23 +446,32 @@ void MainWindow::restoreAndRaise() {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
-    if (!m_forceQuit && m_trayIcon && m_trayIcon->isVisible()) {
-        hide();
-        m_statusLabel->setText(QStringLiteral("已最小化至系统托盘继续后台值守（右键托盘可彻底退出）"));
-        event->ignore();
-        return;
-    }
+    m_forceQuit = true;
     m_controller->gracefulShutdown();
     if (m_trayIcon) {
         m_trayIcon->hide();
     }
     event->accept();
+    qApp->quit();
+}
+
+void MainWindow::onMinimizeToTrayClicked() {
+    if (m_trayIcon && m_trayIcon->isVisible()) {
+        hide();
+        m_statusLabel->setText(QStringLiteral("已隐藏至系统托盘继续后台值守（点击托盘图标可重新打开）"));
+        m_trayIcon->showMessage(
+            QStringLiteral("DeskPilot 后台运行中"),
+            QStringLiteral("窗口已收至系统托盘，点击托盘图标可恢复主界面，右键可彻底退出。"),
+            QSystemTrayIcon::Information,
+            2500);
+    } else {
+        showMinimized();
+    }
 }
 
 void MainWindow::onExitRequested() {
     m_forceQuit = true;
     close();
-    qApp->quit();
 }
 
 void MainWindow::onTrayActivated(QSystemTrayIcon::ActivationReason reason) {

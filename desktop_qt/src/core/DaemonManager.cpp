@@ -19,6 +19,7 @@ DaemonManager::DaemonManager(QObject* parent)
       m_repoRoot(resolveRepoRoot()),
       m_pythonExe(resolvePythonExe()) {
     connect(&m_process, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus) {
+        closeJobHandle();
         emit daemonStopped(exitCode);
     });
     connect(&m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
@@ -27,7 +28,16 @@ DaemonManager::DaemonManager(QObject* parent)
 }
 
 DaemonManager::~DaemonManager() {
-    stopDaemon(1500);
+    stopDaemon(1200);
+}
+
+void DaemonManager::closeJobHandle() {
+#ifdef Q_OS_WIN
+    if (m_jobHandle != nullptr) {
+        CloseHandle(static_cast<HANDLE>(m_jobHandle));
+        m_jobHandle = nullptr;
+    }
+#endif
 }
 
 QString DaemonManager::resolveRepoRoot() {
@@ -86,6 +96,7 @@ bool DaemonManager::startDaemon() {
         return false;
     }
 
+    closeJobHandle();
     m_ipcPort = pickAvailableLoopbackPort();
     m_authToken = generateRandomToken();
 
@@ -112,6 +123,8 @@ bool DaemonManager::startDaemon() {
         QString::number(m_ipcPort),
         QStringLiteral("--ipc-token-env"),
         QStringLiteral("DESKPILOT_IPC_TOKEN"),
+        QStringLiteral("--parent-pid"),
+        QString::number(QCoreApplication::applicationPid()),
     };
 
     m_process.start(m_pythonExe, args);
@@ -120,22 +133,42 @@ bool DaemonManager::startDaemon() {
         return false;
     }
 
+#ifdef Q_OS_WIN
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (job != nullptr) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info))) {
+            const qint64 pid = m_process.processId();
+            HANDLE hProc = (pid > 0)
+                ? OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, static_cast<DWORD>(pid))
+                : nullptr;
+            if (hProc != nullptr) {
+                if (AssignProcessToJobObject(job, hProc)) {
+                    m_jobHandle = static_cast<void*>(job);
+                    job = nullptr;
+                }
+                CloseHandle(hProc);
+            }
+        }
+        if (job != nullptr) {
+            CloseHandle(job);
+        }
+    }
+#endif
+
     emit daemonStarted(m_ipcPort, m_authToken);
     return true;
 }
 
 void DaemonManager::stopDaemon(int graceWaitMs) {
-    if (m_process.state() == QProcess::NotRunning) {
-        return;
+    if (m_process.state() != QProcess::NotRunning) {
+        if (!m_process.waitForFinished(graceWaitMs)) {
+            m_process.kill();
+            m_process.waitForFinished(1000);
+        }
     }
-    if (m_process.waitForFinished(graceWaitMs)) {
-        return;
-    }
-    m_process.terminate();
-    if (!m_process.waitForFinished(800)) {
-        m_process.kill();
-        m_process.waitForFinished(1000);
-    }
+    closeJobHandle();
 }
 
 bool DaemonManager::isRunning() const {

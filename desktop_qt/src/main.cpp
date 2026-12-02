@@ -46,6 +46,7 @@ int main(int argc, char* argv[]) {
     }
 
     deskpilot::AppController controller;
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &controller, &deskpilot::AppController::gracefulShutdown);
     deskpilot::MainWindow window(&controller, /*enableTray=*/!smokeTest);
 
     if (!smokeTest) {

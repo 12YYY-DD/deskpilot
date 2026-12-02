@@ -16,7 +16,7 @@ public:
     static QString resolvePythonExe();
 
     bool startDaemon();
-    void stopDaemon(int graceWaitMs = 2500);
+    void stopDaemon(int graceWaitMs = 1200);
     bool isRunning() const;
 
     quint16 ipcPort() const { return m_ipcPort; }
@@ -31,12 +31,14 @@ signals:
 private:
     static quint16 pickAvailableLoopbackPort();
     static QString generateRandomToken();
+    void closeJobHandle();
 
     QProcess m_process;
     QString m_repoRoot;
     QString m_pythonExe;
     quint16 m_ipcPort = 0;
     QString m_authToken;
+    void* m_jobHandle = nullptr;
 };
 
 }  // namespace deskpilot

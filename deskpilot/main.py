@@ -9,15 +9,20 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ctypes
 import logging
 import os
 import shutil
 import signal
 import subprocess
 import sys
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+import psutil
 
 from deskpilot.config import (
     ConfigLoadError,
@@ -81,6 +86,87 @@ _IM_CONTROL_ONLY_PHRASES: tuple[str, ...] = (
     "重发一次",
     "重新发",
 )
+
+_FULLSCREEN_SCREENSHOT_HINTS: frozenset[str] = frozenset(
+    {"", "桌面", "全屏", "屏幕", "当前画面", "当前屏幕", "system", "desktop", "screen", "fullscreen"}
+)
+
+
+def _start_parent_pid_watchdog(
+    parent_pid: int,
+    loop: asyncio.AbstractEventLoop,
+    stop_event: asyncio.Event,
+) -> threading.Thread | None:
+    """Watch parent UI PID on Windows via Win32 OpenProcess + WaitForSingleObject; exit cleanly if parent dies."""
+    if int(parent_pid) <= 0 or sys.platform != "win32":
+        return None
+
+    def _watch() -> None:
+        SYNCHRONIZE = 0x00100000
+        INFINITE = 0xFFFFFFFF
+        kernel32 = ctypes.windll.kernel32
+        h_proc = kernel32.OpenProcess(SYNCHRONIZE, False, int(parent_pid))
+        if h_proc:
+            try:
+                kernel32.WaitForSingleObject(h_proc, INFINITE)
+            finally:
+                kernel32.CloseHandle(h_proc)
+        logger.info("[DaemonWatchdog] Parent PID %d exited; triggering daemon shutdown.", parent_pid)
+        try:
+            loop.call_soon_threadsafe(stop_event.set)
+        except Exception:
+            pass
+        time.sleep(2.0)
+        os._exit(0)
+
+    t = threading.Thread(target=_watch, name="deskpilot-parent-watchdog", daemon=True)
+    t.start()
+    return t
+
+
+def _acquire_daemon_pidfile(logs_dir: Path) -> Path:
+    """Single-instance orphan cleanup for IPC daemon mode using logs/daemon.pid + strict psutil cmdline check."""
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    pid_path = logs_dir / "daemon.pid"
+    cur_pid = os.getpid()
+    if pid_path.is_file():
+        try:
+            old_pid = int(pid_path.read_text(encoding="utf-8").strip())
+        except Exception:
+            old_pid = 0
+        if old_pid > 0 and old_pid != cur_pid:
+            try:
+                proc = psutil.Process(old_pid)
+                cmdline = " ".join(proc.cmdline()).lower()
+                if "deskpilot.main" in cmdline and "--ipc-port" in cmdline:
+                    logger.warning(
+                        "[DaemonPidfile] Terminating stale orphan DeskPilot IPC daemon pid=%d",
+                        old_pid,
+                    )
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.5)
+                    except psutil.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+                pass
+    try:
+        pid_path.write_text(str(cur_pid), encoding="utf-8")
+    except OSError as exc:
+        logger.debug("[DaemonPidfile] Failed writing %s: %s", pid_path, exc)
+    return pid_path
+
+
+def _release_daemon_pidfile(pid_path: Path | None) -> None:
+    if pid_path is None or not pid_path.is_file():
+        return
+    try:
+        recorded = int(pid_path.read_text(encoding="utf-8").strip())
+        if recorded == os.getpid():
+            pid_path.unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 def _should_target_deskpilot_repo(text: str) -> bool:
@@ -542,20 +628,37 @@ class DeskPilotApp:
         if spec.intent == "screenshot":
             target_hwnd = 0
             target_hint = (spec.target or str(spec.params.get("target") or "")).strip()
-            if target_hint:
+            is_explicit_window = bool(target_hint) and (target_hint.lower() not in _FULLSCREEN_SCREENSHOT_HINTS)
+            if is_explicit_window:
                 try:
-                    from deskpilot.stage_runner import resolve_target_hwnd
+                    from deskpilot.stage_runner import _resolve_target_window
 
-                    target_hwnd = await asyncio.to_thread(
-                        resolve_target_hwnd,
+                    resolved_win = await asyncio.to_thread(
+                        _resolve_target_window,
                         self.core,
                         target_hint,
-                        exclude_titles=(),
-                        exclude_processes=(),
+                        strict_hint_only=True,
                     )
+                    if resolved_win is not None and resolved_win.hwnd != 0:
+                        target_hwnd = resolved_win.hwnd
                 except Exception:
                     target_hwnd = 0
-            cap = await asyncio.to_thread(self.core.capture_screen, target_hwnd, None, "jpeg", 82)
+
+            if target_hwnd != 0:
+                async with self.scheduler.acquire_desktop_seat(
+                    f"{spec.task_id}-focus",
+                    expected_hwnd=target_hwnd,
+                    wait_settled_ms=260,
+                    take_snapshot=False,
+                ):
+                    cap = await asyncio.to_thread(self.core.capture_screen, target_hwnd, None, "jpeg", 82)
+            else:
+                if is_explicit_window and owner_id:
+                    await self.gateway.send_text_async(
+                        owner_id,
+                        f"⚠️ 未找到匹配「{target_hint}」的可见窗口，已改截当前全屏画面：",
+                    )
+                cap = await asyncio.to_thread(self.core.capture_screen, 0, None, "jpeg", 82)
             saved_path: Path | None = None
             try:
                 cap_dir = self.config.paths.resolved_captures_dir()
@@ -965,13 +1068,22 @@ class DeskPilotApp:
         ipc_port: int = 0,
         ipc_token: str | None = None,
         config_path: str | Path | None = None,
+        parent_pid: int = 0,
     ) -> None:
         eb = getattr(self, "event_bus", None)
         if eb is not None:
             eb.emit("service_state", component="daemon", state="starting", detail="正在初始化 DeskCore 与飞书网关…")
 
+        pidfile_path: Path | None = None
+        if int(ipc_port) > 0:
+            pidfile_path = _acquire_daemon_pidfile(Path("logs"))
+
         self.core.init(enable_takeover_hook=True)
         loop = asyncio.get_running_loop()
+        active_stop = stop_event or asyncio.Event()
+        if int(parent_pid) > 0:
+            _start_parent_pid_watchdog(int(parent_pid), loop, active_stop)
+
         self.gateway.set_main_loop(loop)
         if start_feishu_ws:
             try:
@@ -979,9 +1091,9 @@ class DeskPilotApp:
             except Exception as exc:
                 if eb is not None:
                     eb.emit("service_state", component="feishu_ws", state="error", detail=str(exc))
+                _release_daemon_pidfile(pidfile_path)
                 raise
 
-        active_stop = stop_event or asyncio.Event()
         ipc_server = None
         detach_mirror = None
         if int(ipc_port) > 0:
@@ -1031,6 +1143,7 @@ class DeskPilotApp:
                 detach_mirror()
             self.gateway.stop()
             self.core.shutdown()
+            _release_daemon_pidfile(pidfile_path)
             if eb is not None:
                 eb.emit("service_state", component="daemon", state="stopped", detail="服务已优雅停止")
             logger.info("DeskPilot daemon stopped cleanly.")
@@ -1073,6 +1186,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", action="store_true", help="Run non-blocking startup self-check and exit")
     parser.add_argument("--ipc-port", type=int, default=0, help="Enable loopback 127.0.0.1 WebSocket IPC on port (0=off)")
     parser.add_argument("--ipc-token-env", default="", help="Env var name holding IPC auth token")
+    parser.add_argument("--parent-pid", type=int, default=0, help="Parent UI PID to watch; daemon exits if parent dies")
     args = parser.parse_args(argv)
 
     _configure_logging("INFO")
@@ -1094,6 +1208,7 @@ def main(argv: list[str] | None = None) -> int:
             ipc_port=int(args.ipc_port),
             ipc_token=ipc_tok,
             config_path=args.config,
+            parent_pid=int(args.parent_pid),
         )
     )
     return 0

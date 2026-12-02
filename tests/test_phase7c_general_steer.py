@@ -377,19 +377,31 @@ async def test_gate4_media_memory_and_targeted_screenshot() -> None:
     cfg = DeskPilotConfig(feishu=FeishuConfig(app_id="", app_secret="", owner_open_id=""))
     app = DeskPilotApp(cfg)
     captured_hwnds: list[int] = []
+    focused_hwnds: list[int] = []
 
     class _ShotCore:
+        def is_human_takeover(self) -> TakeoverState:
+            return TakeoverState(False, "", 0.0, 0)
+
         def list_windows(self) -> list[WindowEntry]:
             return [
                 WindowEntry(101, "文件资源管理器", 1, (0, 0, 800, 600), False, True),
                 WindowEntry(202, "DeskPilot 桌面控制中心", 2, (100, 100, 1100, 760), False, False),
             ]
 
+        def focus_window(self, hwnd: int, wait_settled_ms: int = 0) -> int:
+            focused_hwnds.append(int(hwnd))
+            return 0
+
+        def uia_snapshot(self, hwnd: int = 0, max_elements: int = 120) -> UIASnapshot:
+            return UIASnapshot("DeskPilot 桌面控制中心", int(hwnd or 202), (100, 100, 1100, 760), 2.0, [])
+
         def capture_screen(self, target_hwnd: int = 0, boxes: Any = None, fmt: str = "jpeg", quality: int = 82) -> CaptureResult:
             captured_hwnds.append(int(target_hwnd))
             return CaptureResult(b"\xff\xd8\xff\xd9", 100, 100, 0, 0, "mock", "jpeg", 0, 1.0)
 
     app.core = _ShotCore()  # type: ignore[assignment]
+    app.scheduler.core = app.core
     with tempfile.TemporaryDirectory(prefix="deskpilot_7c_shot_") as td:
         app.config.paths.output_dir = td
         sp = SubTaskSpec(task_id="shot-dp", intent="screenshot", summary="截取 DeskPilot 窗口", target="DeskPilot", raw_text="截取 DeskPilot 窗口")
@@ -397,11 +409,19 @@ async def test_gate4_media_memory_and_targeted_screenshot() -> None:
         await app._execute_subtask(sp, tr)
         app.history.add_turn("截取 DeskPilot 窗口", tr.context_pool)
 
+        assert focused_hwnds == [202], f"Targeted screenshot MUST focus_window(202) first! got {focused_hwnds}"
         assert captured_hwnds == [202], f"Expected targeted hwnd=202 for DeskPilot, got {captured_hwnds}"
         latest = app.history.latest_files()
         assert len(latest) == 1 and latest[0].is_file() and latest[0].name.startswith("screen_")
 
-    print("[Gate 4] Unified media memory & targeted screenshot: hwnd=202, screenshot_path in ConversationHistory.files=True -> PASS")
+        # Fullscreen intent "桌面" MUST capture target_hwnd=0 without focusing any specific window
+        sp_desk = SubTaskSpec(task_id="shot-desk", intent="screenshot", summary="截取桌面", target="桌面", raw_text="截屏看看桌面")
+        tr_desk = ProgressCardTracker(None, "t", [sp_desk])
+        await app._execute_subtask(sp_desk, tr_desk)
+        assert captured_hwnds[-1] == 0, f"Fullscreen '桌面' MUST capture target_hwnd=0, got {captured_hwnds}"
+        assert focused_hwnds == [202], f"Fullscreen '桌面' should not focus a specific window, got {focused_hwnds}"
+
+    print("[Gate 4] Unified media memory & targeted screenshot: focus+hwnd=202, desktop=0, files=True -> PASS")
 
 
 # =============================================================================
@@ -647,9 +667,66 @@ async def test_gate6_splash_to_main_hwnd_handoff() -> None:
     assert len(core_phone.clicks) == 1, f"Expected strictly 1 click (entry) + 0 clicks after phone_confirm, got {core_phone.clicks}"
     assert core_phone.red_box_hwnds == [], f"Expected 0 red boxes on human_handoff, got {core_phone.red_box_hwnds}"
 
+    # 6c. Anti-false-start guard: small login splash (320x420) showing nickname Text("壮志凌雲") without Edit or resize
+    #     MUST NEVER be mistaken for ready main window -> MUST wait until timeout and return loading_timeout!
+    class _StuckSplashCore:
+        def __init__(self) -> None:
+            self.clicked = False
+            self.red_boxes = 0
+
+        def is_human_takeover(self) -> TakeoverState:
+            return TakeoverState(False, "", 0.0, 0)
+
+        def list_windows(self) -> list[WindowEntry]:
+            return [WindowEntry(OLD_HWND, "微信", 702, (600, 300, 920, 720), False, True)]
+
+        def focus_window(self, hwnd: int, wait_settled_ms: int = 0) -> int:
+            return 0
+
+        def uia_snapshot(self, hwnd: int = 0, max_elements: int = 120) -> UIASnapshot:
+            if not self.clicked:
+                return UIASnapshot(
+                    "微信",
+                    OLD_HWND,
+                    (600, 300, 920, 720),
+                    3.0,
+                    [UIElement(1, "Button", "进入微信", "", (680, 500, 840, 540), enabled=True)],
+                )
+            return UIASnapshot(
+                "微信",
+                OLD_HWND,
+                (600, 300, 920, 720),
+                3.0,
+                [UIElement(1, "Text", "壮志凌雲", "", (700, 440, 820, 470), enabled=True)],
+            )
+
+        def click(self, x: int, y: int, button: str = "left") -> None:
+            self.clicked = True
+
+        def capture_screen(self, target_hwnd: int = 0, boxes: Any = None, fmt: str = "jpeg", quality: int = 82) -> CaptureResult:
+            if boxes:
+                self.red_boxes += 1
+            return CaptureResult(b"\xff\xd8\xff\xd9", 320, 420, 0, 0, "mock", "jpeg", 0, 1.0)
+
+    core_stuck = _StuckSplashCore()
+    sched_stuck = ResourceLockScheduler(core_stuck, gateway=gw)  # type: ignore[arg-type]
+    im_stuck = IMMessenger(core_stuck, sched_stuck, gw)  # type: ignore[arg-type]
+    _, err_stuck = await im_stuck._ensure_post_entry_window_ready(
+        "g6-stuck",
+        "微信",
+        OLD_HWND,
+        False,
+        "ou_g6",
+        recipient="张三",
+        max_wait_s=0.65,
+        poll_interval_s=0.15,
+    )
+    assert err_stuck is not None and err_stuck.status == "loading_timeout", f"Small splash with nickname MUST timeout safely, got {err_stuck}"
+    assert core_stuck.red_boxes == 0
+
     print(
         f"[Gate 6] Splash->Main HWND handoff: {OLD_HWND}->{NEW_HWND}, red_box_hwnds={core_ok.red_box_hwnds}, "
-        f"phone_confirm_clicks={len(core_phone.clicks)} -> PASS"
+        f"phone_confirm_clicks={len(core_phone.clicks)}, small_splash_guard=loading_timeout -> PASS"
     )
 
 

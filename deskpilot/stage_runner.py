@@ -142,6 +142,7 @@ _HINT_WINDOW_ALIASES: dict[str, tuple[str, ...]] = {
     "word": ("word", ".docx"),
     "excel": ("excel", ".xlsx"),
     "飞书": ("飞书", "lark", "feishu"),
+    "deskpilot": ("deskpilot",),
 }
 
 _HINT_PROCESS_ALIASES: dict[str, tuple[str, ...]] = {
@@ -160,6 +161,7 @@ _HINT_PROCESS_ALIASES: dict[str, tuple[str, ...]] = {
     "微信": ("weixin.exe", "wechat.exe"),
     "qq": ("qq.exe",),
     "飞书": ("feishu.exe", "lark.exe"),
+    "deskpilot": ("deskpilot.exe",),
 }
 
 _FORBIDDEN_START_MENU_KEYS: frozenset[str] = frozenset({"win", "lwin", "rwin", "meta", "super"})

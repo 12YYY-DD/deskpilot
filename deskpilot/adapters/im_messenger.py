@@ -225,7 +225,7 @@ def _compute_safe_input_xy(rect: tuple[int, int, int, int]) -> tuple[int, int]:
     x1, y1, x2, y2 = rect
     w = max(1, x2 - x1)
     h = max(1, y2 - y1)
-    return (x1 + int(0.68 * w), y2 - max(65, min(95, int(0.12 * h))))
+    return (x1 + int(0.68 * w), y2 - max(75, min(115, int(0.14 * h))))
 
 
 def _build_virtual_send_box(rect: tuple[int, int, int, int], profile: IMAppProfile) -> UIElement:
@@ -513,7 +513,11 @@ class IMMessenger:
         # (b) Non-blocking wait loop (max 12.0s, 0.35s interval) for splash -> main window handoff
         old_w = max(0, old_rect[2] - old_rect[0])
         old_h = max(0, old_rect[3] - old_rect[1])
+        is_small_login_splash = old_w > 0 and old_h > 0 and (old_w < 520 or old_h < 420)
         cur_hwnd = old_hwnd
+        last_cur_w = old_w
+        last_cur_h = old_h
+        last_has_edit = False
         t_start = time.monotonic()
         deadline = t_start + max(0.5, float(max_wait_s))
 
@@ -578,22 +582,29 @@ class IMMessenger:
                 snap_poll.elements, window_title=snap_poll.window_title
             )
             last_loading_kw = loading_kw
+            cur_w = max(0, snap_poll.rect[2] - snap_poll.rect[0])
+            cur_h = max(0, snap_poll.rect[3] - snap_poll.rect[1])
+            has_real_edit = _pick_chat_input_box(snap_poll) is not None
+            last_cur_w, last_cur_h, last_has_edit = cur_w, cur_h, has_real_edit
 
             if not loading_kw and entry_still is None:
                 if cur_hwnd != old_hwnd:
                     await asyncio.sleep(0.35)
                     return cur_hwnd, None
-                cur_w = max(0, snap_poll.rect[2] - snap_poll.rect[0])
-                cur_h = max(0, snap_poll.rect[3] - snap_poll.rect[1])
-                if (
-                    cur_w >= old_w + 150
-                    or cur_h >= old_h + 120
-                    or _has_uia_chat_controls(snap_poll)
-                    or (time.monotonic() - t_start) >= 1.2
+                expanded = (cur_w >= old_w + 150) or (cur_h >= old_h + 120)
+                if expanded or has_real_edit or (
+                    (not is_small_login_splash) and (time.monotonic() - t_start) >= 1.2
                 ):
                     return cur_hwnd, None
 
-        if last_loading_kw:
+        stuck_on_small_splash = (
+            cur_hwnd == old_hwnd
+            and is_small_login_splash
+            and not (last_cur_w >= old_w + 150 or last_cur_h >= old_h + 120)
+            and not last_has_edit
+        )
+        if last_loading_kw or stuck_on_small_splash:
+            detail_kw = f"「{last_loading_kw}」过渡加载态" if last_loading_kw else "未展开的登录小窗状态"
             return cur_hwnd, IMSendResult(
                 ok=False,
                 status="loading_timeout",
@@ -601,8 +612,8 @@ class IMMessenger:
                 app_name=display_app,
                 target_hwnd=cur_hwnd,
                 reason=(
-                    f"「{display_app}」在免密进入后持续处于「{last_loading_kw}」过渡加载态超过 "
-                    f"{max_wait_s:.0f}s，主窗口尚未就绪，已安全中止（未在加载小窗上画红框）。"
+                    f"「{display_app}」在免密进入后持续处于{detail_kw}超过 "
+                    f"{max_wait_s:.0f}s，主窗口尚未就绪，已安全中止（未在登录小窗上搜索或画红框）。"
                 ),
             )
         return cur_hwnd, None
@@ -723,9 +734,16 @@ class IMMessenger:
                 else:
                     await asyncio.to_thread(self.core.focus_window, hwnd, 120)
                     await self._send_keys(profile.search_hotkey)
-                await asyncio.sleep(0.20)
+                await asyncio.sleep(0.15)
+                try:
+                    await self._send_keys(["ctrl", "a"])
+                    await asyncio.sleep(0.03)
+                    await self._send_keys(["backspace"])
+                    await asyncio.sleep(0.03)
+                except Exception:
+                    pass
                 await asyncio.to_thread(self.core.paste_text_atomic, recipient, True)
-                await asyncio.sleep(0.50)
+                await asyncio.sleep(0.65)
 
                 snap_search = await asyncio.to_thread(self.core.uia_snapshot, hwnd, 80)
                 match_item = snap_search.find_by_name(recipient, role="ListItem", exact=False)
@@ -734,7 +752,7 @@ class IMMessenger:
                     await asyncio.to_thread(self.core.click, mx, my)
                 else:
                     await asyncio.to_thread(self.core.key, "enter")
-                await asyncio.sleep(0.35)
+                await asyncio.sleep(0.40)
 
                 snap = await asyncio.to_thread(self.core.uia_snapshot, hwnd, 80)
                 handoff_post = detect_human_handoff_gate(
@@ -784,13 +802,14 @@ class IMMessenger:
                 else:
                     ix, iy = _compute_safe_input_xy(snap.rect)
                 await asyncio.to_thread(self.core.click, ix, iy)
-                await asyncio.sleep(0.08)
+                await asyncio.sleep(0.10)
                 if clear_existing_draft:
                     try:
-                        await self._send_keys(["ctrl", "a"])
-                        await asyncio.sleep(0.02)
-                        await self._send_keys(["backspace"])
-                        await asyncio.sleep(0.02)
+                        for _ in range(2):
+                            await self._send_keys(["ctrl", "a"])
+                            await asyncio.sleep(0.05)
+                            await self._send_keys(["backspace"])
+                            await asyncio.sleep(0.05)
                     except Exception:
                         pass
                 if text:
@@ -799,6 +818,8 @@ class IMMessenger:
                     await asyncio.to_thread(self.core.paste_image_atomic, image_bytes, True)
                 if norm_files:
                     await asyncio.to_thread(self.core.paste_files_atomic, norm_files, True)
+                if image_bytes or norm_files:
+                    await asyncio.sleep(0.25)
 
                 snap = await asyncio.to_thread(self.core.uia_snapshot, hwnd, 80)
                 send_btn = _pick_send_button(snap)
@@ -1052,8 +1073,9 @@ class IMMessenger:
                 )
                 cx, cy = _compute_safe_input_xy(cur_rect)
                 await asyncio.to_thread(self.core.click, cx, cy)
+                await asyncio.sleep(0.08)
                 await self._send_keys(profile.send_hotkey)
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(0.30)
                 try:
                     cap_receipt = await asyncio.to_thread(
                         self.core.capture_screen, hwnd, None, "jpeg", 80

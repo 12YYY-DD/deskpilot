@@ -667,6 +667,7 @@ class AppLauncher:
         entry_name: str = "",
         launched_target: str = "",
         wait_settled_ms: int = 0,
+        cold_start_recheck: bool = False,
         max_wait_s: float = 8.0,
         poll_interval_s: float = 0.35,
     ) -> WindowEntry:
@@ -682,6 +683,7 @@ class AppLauncher:
 
         clicked = False
         in_loading = False
+        need_cold_recheck = False
         old_hwnd = win.hwnd
         old_rect = win.rect
         async with self.scheduler.acquire_desktop_seat(
@@ -692,6 +694,9 @@ class AppLauncher:
             snap = seat.snapshot
             if snap is not None:
                 old_rect = snap.rect
+                ow = max(0, old_rect[2] - old_rect[0])
+                oh = max(0, old_rect[3] - old_rect[1])
+                is_small_now = ow > 0 and oh > 0 and (ow < 520 or oh < 420)
                 if (
                     detect_human_handoff_gate(
                         window_title=snap.window_title, elements=snap.elements
@@ -708,6 +713,38 @@ class AppLauncher:
                         snap.elements, window_title=snap.window_title
                     ):
                         in_loading = True
+                    elif cold_start_recheck and is_small_now and not any(
+                        el.role in ("Edit", "Document") and el.enabled for el in snap.elements
+                    ):
+                        need_cold_recheck = True
+
+        # Cold-start small splash recheck: avoid missing "进入微信" during initial 0.3s white-box render
+        if need_cold_recheck:
+            await asyncio.sleep(0.60)
+            async with self.scheduler.acquire_desktop_seat(
+                f"{task_id}-recheck",
+                expected_hwnd=win.hwnd,
+                wait_settled_ms=0,
+            ) as seat2:
+                snap2 = seat2.snapshot
+                if snap2 is not None:
+                    old_rect = snap2.rect
+                    if (
+                        detect_human_handoff_gate(
+                            window_title=snap2.window_title, elements=snap2.elements
+                        )
+                        is None
+                    ):
+                        entry_btn2 = find_passwordless_entry_button(
+                            snap2.elements, window_title=snap2.window_title
+                        )
+                        if entry_btn2 is not None:
+                            await asyncio.to_thread(self.core.click, *entry_btn2.center)
+                            clicked = True
+                        elif detect_transition_loading(
+                            snap2.elements, window_title=snap2.window_title
+                        ):
+                            in_loading = True
 
         if not clicked and not in_loading:
             return win
@@ -715,6 +752,7 @@ class AppLauncher:
         # Non-blocking wait (outside DesktopSeatLock) for transition splash -> main window handoff
         old_w = max(0, old_rect[2] - old_rect[0])
         old_h = max(0, old_rect[3] - old_rect[1])
+        is_small_login_splash = old_w > 0 and old_h > 0 and (old_w < 520 or old_h < 420)
         cur_win = win
         t_start = time.monotonic()
         deadline = t_start + max(0.5, float(max_wait_s))
@@ -768,10 +806,12 @@ class AppLauncher:
                     return cur_win
                 cur_w = max(0, snap_poll.rect[2] - snap_poll.rect[0])
                 cur_h = max(0, snap_poll.rect[3] - snap_poll.rect[1])
-                if (
-                    cur_w >= old_w + 150
-                    or cur_h >= old_h + 120
-                    or (time.monotonic() - t_start) >= 1.2
+                has_real_edit = any(
+                    el.role in ("Edit", "Document") and el.enabled for el in snap_poll.elements
+                )
+                expanded = (cur_w >= old_w + 150) or (cur_h >= old_h + 120)
+                if expanded or has_real_edit or (
+                    (not is_small_login_splash) and (time.monotonic() - t_start) >= 1.2
                 ):
                     return cur_win
 
@@ -1102,6 +1142,7 @@ class AppLauncher:
             entry_name=(entry.name if entry is not None else ""),
             launched_target=launched_target,
             wait_settled_ms=80,
+            cold_start_recheck=True,
         )
 
         # Step 3: Capture ready window screenshot and push to Feishu
