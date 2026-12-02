@@ -1,17 +1,18 @@
 # DeskPilot 研发进展台账与施工交接手册（供新开「架构师对话」与「施工对话」直接接力）
 
 > [!IMPORTANT]
-> **双对话协同研发顶层契约（新开对话必读）**：
-> 1. **架构师对话（Read-Only Principal Architect, Algorithm Analyst & QA Gatekeeper）**：
->    - **严格只读角色**：**绝不直接创建或修改工作区代码文件（`.cpp` / `.h` / `.py` / `.ps1` / `.toml` / `.cmd`）**（仅在阶段完工后按约定同步 `.md` 文档）；只负责只读审查源码/日志/测试、设计五层通用架构与算法、解答原理问题、输出可直接复制给施工对话执行的完整提示词，并在施工完成后做独立只读代码审查、自检核验与真机遥测联合验收。
-> 2. **施工对话（Implementation Engineer）**：
+> **双对话协同研发与文档目录铁律（新开对话 / 切换模型必读，详规见 [`docs/WORKFLOW.md`](../docs/WORKFLOW.md) 与根目录 [`AGENTS.md`](../AGENTS.md)）**：
+> 1. **严禁在 C 盘生成项目文档**：所有计划书、交接手册与架构文档必须落在仓库 `E:\deskpilot\` 内——计划类一律放入 **`plan/`**（如 `plan/v2_expert_system_plan.md`），交接类一律放入 **`交接/`**（本文件），架构与工作流规范放 **`docs/`**，并随项目推进持续保持同步。
+> 2. **架构师对话（Read-Only Principal Architect, Algorithm Analyst & QA Gatekeeper）**：
+>    - **严格只读代码**：**绝不直接创建或修改代码/脚本/配置文件（`.cpp` / `.h` / `.py` / `.ps1` / `.toml` / `.cmd`）**；负责只读审查源码/日志/测试、设计五层通用架构与算法、输出可直接复制给施工对话执行的提示词、独立门禁与真机遥测复核，并负责同步维护仓库内 `.md` 项目文档。
+> 3. **施工对话（Implementation Engineer）**：
 >    - **严格按五层架构施工与汇报**：所有改动说明必须明确归属至 **桌面表现层 / 第 0 层（`Gateway & ASR & IPC`）/ 第 1 层（`Observer`）/ 第 2 层（`Planner & Scheduler`）/ 第 3 层（`Executor`）/ 第 4 层（`Verifier & Guardrails`）**；每次改完必须顺序跑通 `main --check` 与相关门禁并报告量化指标。
-> 3. **联合复核 + 真机诊断遥测联动工作流**：
+> 4. **联合复核 + 真机诊断遥测联动工作流**：
 >    - 施工对话完成提交后，用户可直接通过手机飞书或本地 Qt 客户端执行真机测试；架构师对话直接读取后端持续生成的全脱敏只读诊断镜像 [ui_state_snapshot.json](file:///E:/deskpilot/logs/ui_state_snapshot.json) 与 [ui_events.jsonl](file:///E:/deskpilot/logs/ui_events.jsonl)（配合 `outputs/captures/` 与进程核查），一次性完成代码审查与真机验证。
-> 4. **阶段完工文档同步与 Git 版本铁律**：
->    - **每完成一个完整阶段并验收通过后，必须同步更新 `docs/ARCHITECTURE.md`、`docs/IMPLEMENTATION_PLAYBOOK.md` 与 `README.md`（严守 Gate 4 词条保护）**；
+> 5. **阶段完工文档同步与 Git 版本铁律**：
+>    - **每完成一个完整阶段并验收通过后，必须同步更新 `plan/`、`交接/IMPLEMENTATION_PLAYBOOK.md`、`docs/ARCHITECTURE.md`、`docs/WORKFLOW.md` 与 `README.md`（严守 Gate 4 词条保护）**；
 >    - 新功能统一在特性分支（`feat/*` / `fix/*`）开发，通过全量门禁、架构师复核与真机验证后再 `--no-ff` 合并回 `main`、打里程碑 Tag 并推送至 `git@github.com:12YYY-DD/deskpilot.git`（推送前必查 `git ls-files` 确保 0 密钥、0 构建产物）。
-> 5. **全局共同红线**：
+> 6. **全局共同红线**：
 >    - **后端零显存常驻（`0 MB` GPU VRAM）**：后端第 0-4 层严禁引入 PyTorch/CUDA，原生截屏默认零显存 GDI，确保 RTX 4060 Laptop 8GB 显存 100% 留给游戏；前端为独立解耦的原生 C++20 Qt 6.9.3 Widgets 客户端 `DeskPilot.exe`；
 >    - **零密钥泄露**：严禁读取打印或暴露私有 `E:\deskpilot\config.toml` 中的 `app_id`、`app_secret`、`api_key`、`owner_open_id`；
 >    - **安全合规红线**：严禁削弱或绕过 `HUMAN_HANDOFF_GATE`（真凭据/扫码/手机确认/验证码/闭卷监考 0 点击停机）与 `RED_LIGHT`（发送/提交/删除/付款/高危命令红框审批卡 + `verify_before_commit_async`）；
@@ -54,13 +55,18 @@
 ```text
 E:\deskpilot\
 ├── .gitignore                        # 严格忽略 config.toml、outputs/、jobs/、logs/、desktop_qt/build/、dist_qt/、deskpilot/_bin/、模型缓存
+├── AGENTS.md                         # 仓库根目录自动发现入口：切换模型/新开对话自动继承工作流铁律
 ├── README.md                         # 快速上手、原生 Qt6 客户端、飞书开通 5 步清单、防锁屏、开机自启与日常命令
 ├── config.example.toml               # 脱敏配置模板（含 [agent].default_agent 与三档 DeepSeek 模型）
 ├── Start-DeskPilot.cmd               # 命令行快速启动入口（排障/纯终端模式保留）
 ├── Run-Host-Check.cmd                # 宿主机真实桌面一键硬件自检
+├── plan\                             # 所有阶段计划、演进路线图与待评审方案（持续更新，绝不写 C 盘）
+│   └── v2_expert_system_plan.md      # DeskPilot v2.0 电子设备专家系统演进计划（Phase 8A / 8B / 9）
+├── 交接\                             # 所有阶段交接文档与进展台账（每完整阶段同步更新，绝不写 C 盘）
+│   └── IMPLEMENTATION_PLAYBOOK.md    # 本文件：双对话交接、里程碑台账、全量 43 项门禁与 Backlog
 ├── docs\
-│   ├── ARCHITECTURE.md               # v5 前后端 C/S 解耦与五层架构全景（含 Phase 7A/7B/7C 全部机制）
-│   └── IMPLEMENTATION_PLAYBOOK.md    # 本文件：双对话协作契约、里程碑台账、全量 43 项门禁与 Backlog
+│   ├── WORKFLOW.md                   # 项目协同工作流、目录治理铁律（禁写 C 盘）与红线规范
+│   └── ARCHITECTURE.md               # v5 前后端 C/S 解耦与五层架构全景（含 Phase 7A/7B/7C 全部机制）
 ├── scripts\
 │   ├── Build-Native.ps1              # CMake + Ninja + MinGW 一键编译 -> deskpilot\_bin\deskcore.dll
 │   ├── Build-DesktopQt.ps1           # CMake + Ninja + Qt 6.9.3 + windeployqt 一键编译部署 -> dist_qt\DeskPilot.exe
@@ -148,7 +154,7 @@ E:\deskpilot\
 4. **Phase 7A C/S 本机 IPC 后端 + 智能体切换 + 零闪黑框（`v0.7.0-ipc-backend` / `f9e512d`）**：
    - `_query_process_vram_mb()` 加入 `CREATE_NO_WINDOW` 彻底根治 `nvidia-smi` 每 8 秒闪黑框；
    - 新增 `LocalIpcServer`（`127.0.0.1` WebSocket 协议 `v1` + 并发分发 + 脱敏只读诊断镜像 `logs/ui_state_snapshot.json` 与 `ui_events.jsonl`）；
-   - 新增 `[agent].default_agent`、`ChatGPTDesktopController`（本机 `ChatGPT.exe`），统一双智能体路由优先级并收紧 `_should_target_deskpilot_repo()` 消除文件名误判（**已清零原 Backlog #1 与 #2**）；`tests/test_phase7a_ipc_agent.py` 5/5 PASS。
+   - 新增 `[agent].default_agent`、`ChatGPTDesktopController`（本机 `ChatGPT.exe`），统一双智能体路由优先级并收紧 `_should_target_deskpilot_repo()` 消除文件名误判；`tests/test_phase7a_ipc_agent.py` 5/5 PASS。
 5. **Phase 7B 原生 C++20 Qt 6.9.3 浅色毛玻璃客户端（`v0.8.0-qt6-desktop` / `3eaf317`）**：
    - 构建独立 C++20 Qt 6.9.3 Widgets 客户端 `desktop_qt/` -> `dist_qt/DeskPilot.exe`（Win11 DWM Acrylic/Mica 浅色毛玻璃 + 外置 `light_glass.qss` + 9 枚 SVG 图标），切换 `DeskPilot.lnk` 指向 `dist_qt\DeskPilot.exe`；`tests/test_phase7b_qt_client.py` 3/3 PASS。
 6. **Phase 7C 泛化免密进入、窗口句柄交接、实时改单、零孤儿退出与 Qt6 开机自启（`v0.8.1-live-steer` / `f7810de`）**：
@@ -159,14 +165,13 @@ E:\deskpilot\
 
 ---
 
-## 四、后续待排期候选优化（Backlog，均需新开特性分支施工）
+## 四、当前在研规划与后续 Backlog
 
-以下为当前剩余的低优先级候选项（不影响 `v0.8.1` 主干稳定运行，按需择期排期）：
-
-1. **`chatgpt_web.py` 网页兜底适配器专项加固（第 3 层 `deskpilot/adapters/chatgpt_web.py`）**：
-   - 当前日常 ChatGPT 委派已主切至原生 `chatgpt_desktop.py`（`ChatGPT.exe`）；如需继续增强网页兜底通道，可将 `_select_file()` 轮询移出 `DesktopSeatLock` 持锁块、为 `_picker()` 使用独立 `ctypes.WinDLL("user32")` 显式 64 位签名，并放宽 `_top_level_url()` 对无害 query 参数的容错。
-2. **Qt 6.9.3 客户端多皮肤与多媒体气泡体验扩展（桌面表现层 `desktop_qt/`）**：
-   - 可在 `desktop_qt/resources/styles/` 扩展浅色/深色/自定义主题一键切换，或在 `ChatBubbleDelegate` 支持点击消息流中的截屏缩略图直接大图预览。
+1. **近期收尾（Step 0）**：修复 Win11 深色系统主题下托盘右键 `QMenu` 黑底蓝字（`Fusion` 样式 + 浅色 `QPalette`）并推送本次文档规范升级至 `origin/main`。
+2. **下一大阶段主线（详见 [`plan/v2_expert_system_plan.md`](../plan/v2_expert_system_plan.md)）**：
+   - **Phase 8A**：推倒旧规则状态机，构建「控制物件体系（`deskpilot/devices/`）+ 通用多模态 Tool-Calling Harness（`deskpilot/harness/`）」；
+   - **Phase 8B**：上线「自我体系（`memory/skills/*.md` 经验库反思 + `outputs/trajectories/` 脱敏轨迹与 DPO 纠偏对录制）」；
+   - **Phase 9**：基于自有个人轨迹微调开源 7B 视觉小模型（路线 C），并可扩展多设备控制物件。
 
 ---
 

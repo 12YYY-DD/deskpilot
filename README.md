@@ -3,7 +3,9 @@
 DeskPilot 是一套运行在 Windows 个人电脑上的远程桌面协同代理：无需公网 IP 或内网穿透，通过**飞书 WebSocket 长连接**接收手机语音条、文字、图片与图文混排指令，在本地以后端 **`0 MB` GPU 显存常驻**完成离线中文语音转写、高速 C++20 桌面观察与安全操控；采用**前后端 C/S 解耦架构**，前端提供**原生 C++20 Qt 6.9.3 浅色毛玻璃桌面控制中心（`dist_qt\DeskPilot.exe`、`DeskPilot.lnk` 桌面快捷方式 + Win32 Job Object 零孤儿托管 + 开机静默托盘自启）**，双向同步飞书消息流、一键热切默认委派智能体（**Antigravity / ChatGPT 桌面端**）、实时查看 DeepSeek 余额与模型调用，支持**免密一键进入与登录后主窗句柄交接、声明式覆盖清空、实时撤单/改单（Live Steering）**，并将全部运行产出统一归档至 `outputs/` 专属目录。
 
 - 详细五层架构、C/S 本机 IPC 协议与 Qt 6.9.3 客户端设计：见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
-- 双对话（架构师只读对话 + 施工对话）接力规范、真机诊断遥测联动流程与最新里程碑台账：见 [`docs/IMPLEMENTATION_PLAYBOOK.md`](docs/IMPLEMENTATION_PLAYBOOK.md)
+- 项目双对话协同工作流与文档目录治理规范（严禁写 C 盘）：见 [`docs/WORKFLOW.md`](docs/WORKFLOW.md) 与 [`AGENTS.md`](AGENTS.md)
+- 演进计划与路线图目录：见 [`plan/v2_expert_system_plan.md`](plan/v2_expert_system_plan.md)
+- 阶段交接手册与最新里程碑台账：见 [`交接/IMPLEMENTATION_PLAYBOOK.md`](交接/IMPLEMENTATION_PLAYBOOK.md)
 
 ---
 
