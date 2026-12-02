@@ -17,14 +17,17 @@ int main(int argc, char* argv[]) {
     QCommandLineParser parser;
     parser.addHelpOption();
     QCommandLineOption smokeOpt(QStringLiteral("smoke-test"), QStringLiteral("Render window, verify IPC snapshot, and exit."));
+    QCommandLineOption startMinOpt(QStringLiteral("start-minimized"), QStringLiteral("Start silently in system tray without popping main window."));
     QCommandLineOption portOpt(QStringLiteral("ipc-port"), QStringLiteral("Connect to existing loopback IPC port."), QStringLiteral("port"), QStringLiteral("0"));
     QCommandLineOption tokenOpt(QStringLiteral("ipc-token"), QStringLiteral("Auth token for existing IPC port."), QStringLiteral("token"), QStringLiteral(""));
     parser.addOption(smokeOpt);
+    parser.addOption(startMinOpt);
     parser.addOption(portOpt);
     parser.addOption(tokenOpt);
     parser.process(app);
 
     const bool smokeTest = parser.isSet(smokeOpt);
+    const bool startMinimized = parser.isSet(startMinOpt);
     const quint16 extPort = static_cast<quint16>(parser.value(portOpt).toUInt());
     const QString extToken = parser.value(tokenOpt).trimmed();
 
@@ -46,6 +49,7 @@ int main(int argc, char* argv[]) {
     }
 
     deskpilot::AppController controller;
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &controller, &deskpilot::AppController::gracefulShutdown);
     deskpilot::MainWindow window(&controller, /*enableTray=*/!smokeTest);
 
     if (!smokeTest) {
@@ -61,7 +65,9 @@ int main(int argc, char* argv[]) {
         });
     }
 
-    window.show();
+    if (!startMinimized || smokeTest) {
+        window.show();
+    }
 
     if (extPort > 0 && !extToken.isEmpty()) {
         controller.connectExternalIpc(extPort, extToken);

@@ -42,6 +42,7 @@ private slots:
     void onOpenOutputsClicked();
     void onArtifactDoubleClicked(QListWidgetItem* item);
     void onTrayActivated(QSystemTrayIcon::ActivationReason reason);
+    void onMinimizeToTrayClicked();
     void onExitRequested();
 
 private:

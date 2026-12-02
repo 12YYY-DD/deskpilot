@@ -657,6 +657,166 @@ class AppLauncher:
                         return w
         return None
 
+    async def _try_click_passwordless_entry(
+        self,
+        task_id: str,
+        win: WindowEntry,
+        *,
+        app_query: str = "",
+        ready_window_substr: str | None = None,
+        entry_name: str = "",
+        launched_target: str = "",
+        wait_settled_ms: int = 0,
+        cold_start_recheck: bool = False,
+        max_wait_s: float = 8.0,
+        poll_interval_s: float = 0.35,
+    ) -> WindowEntry:
+        """Short-slice DesktopSeatLock: click one-click passwordless entry button if safe, then wait for handoff.
+
+        Returns the updated WindowEntry (may have a brand-new HWND after splash -> main window replacement).
+        """
+        from deskpilot.guardrails import (
+            detect_human_handoff_gate,
+            detect_transition_loading,
+            find_passwordless_entry_button,
+        )
+
+        clicked = False
+        in_loading = False
+        need_cold_recheck = False
+        old_hwnd = win.hwnd
+        old_rect = win.rect
+        async with self.scheduler.acquire_desktop_seat(
+            task_id,
+            expected_hwnd=win.hwnd,
+            wait_settled_ms=wait_settled_ms,
+        ) as seat:
+            snap = seat.snapshot
+            if snap is not None:
+                old_rect = snap.rect
+                ow = max(0, old_rect[2] - old_rect[0])
+                oh = max(0, old_rect[3] - old_rect[1])
+                is_small_now = ow > 0 and oh > 0 and (ow < 520 or oh < 420)
+                if (
+                    detect_human_handoff_gate(
+                        window_title=snap.window_title, elements=snap.elements
+                    )
+                    is None
+                ):
+                    entry_btn = find_passwordless_entry_button(
+                        snap.elements, window_title=snap.window_title
+                    )
+                    if entry_btn is not None:
+                        await asyncio.to_thread(self.core.click, *entry_btn.center)
+                        clicked = True
+                    elif detect_transition_loading(
+                        snap.elements, window_title=snap.window_title
+                    ):
+                        in_loading = True
+                    elif cold_start_recheck and is_small_now and not any(
+                        el.role in ("Edit", "Document") and el.enabled for el in snap.elements
+                    ):
+                        need_cold_recheck = True
+
+        # Cold-start small splash recheck: avoid missing "进入微信" during initial 0.3s white-box render
+        if need_cold_recheck:
+            await asyncio.sleep(0.60)
+            async with self.scheduler.acquire_desktop_seat(
+                f"{task_id}-recheck",
+                expected_hwnd=win.hwnd,
+                wait_settled_ms=0,
+            ) as seat2:
+                snap2 = seat2.snapshot
+                if snap2 is not None:
+                    old_rect = snap2.rect
+                    if (
+                        detect_human_handoff_gate(
+                            window_title=snap2.window_title, elements=snap2.elements
+                        )
+                        is None
+                    ):
+                        entry_btn2 = find_passwordless_entry_button(
+                            snap2.elements, window_title=snap2.window_title
+                        )
+                        if entry_btn2 is not None:
+                            await asyncio.to_thread(self.core.click, *entry_btn2.center)
+                            clicked = True
+                        elif detect_transition_loading(
+                            snap2.elements, window_title=snap2.window_title
+                        ):
+                            in_loading = True
+
+        if not clicked and not in_loading:
+            return win
+
+        # Non-blocking wait (outside DesktopSeatLock) for transition splash -> main window handoff
+        old_w = max(0, old_rect[2] - old_rect[0])
+        old_h = max(0, old_rect[3] - old_rect[1])
+        is_small_login_splash = old_w > 0 and old_h > 0 and (old_w < 520 or old_h < 420)
+        cur_win = win
+        t_start = time.monotonic()
+        deadline = t_start + max(0.5, float(max_wait_s))
+
+        while time.monotonic() <= deadline:
+            await asyncio.sleep(poll_interval_s)
+            try:
+                wins = await asyncio.to_thread(self.core.list_windows)
+            except Exception:
+                wins = []
+
+            old_visible = any(w.hwnd == old_hwnd and not w.minimized for w in wins)
+            cand = self._find_existing_app_window(
+                wins,
+                app_query or win.title,
+                ready_window_substr=ready_window_substr,
+                entry_name=entry_name,
+                launched_target=launched_target,
+                allow_minimized=False,
+            )
+            if cand is not None and cand.hwnd != old_hwnd:
+                cw = max(0, cand.rect[2] - cand.rect[0])
+                ch = max(0, cand.rect[3] - cand.rect[1])
+                if (not old_visible) or (cw >= 520 and ch >= 380):
+                    cur_win = cand
+            elif cur_win.hwnd == old_hwnd and not old_visible:
+                continue
+
+            try:
+                snap_poll = await asyncio.to_thread(self.core.uia_snapshot, cur_win.hwnd, 80)
+            except Exception:
+                continue
+
+            if (
+                detect_human_handoff_gate(
+                    window_title=snap_poll.window_title, elements=snap_poll.elements
+                )
+                is not None
+            ):
+                return cur_win
+
+            loading_kw = detect_transition_loading(
+                snap_poll.elements, window_title=snap_poll.window_title
+            )
+            entry_still = find_passwordless_entry_button(
+                snap_poll.elements, window_title=snap_poll.window_title
+            )
+            if not loading_kw and entry_still is None:
+                if cur_win.hwnd != old_hwnd:
+                    await asyncio.sleep(0.35)
+                    return cur_win
+                cur_w = max(0, snap_poll.rect[2] - snap_poll.rect[0])
+                cur_h = max(0, snap_poll.rect[3] - snap_poll.rect[1])
+                has_real_edit = any(
+                    el.role in ("Edit", "Document") and el.enabled for el in snap_poll.elements
+                )
+                expanded = (cur_w >= old_w + 150) or (cur_h >= old_h + 120)
+                if expanded or has_real_edit or (
+                    (not is_small_login_splash) and (time.monotonic() - t_start) >= 1.2
+                ):
+                    return cur_win
+
+        return cur_win
+
     async def launch_and_watch(
         self,
         task_id: str,
@@ -694,12 +854,15 @@ class AppLauncher:
         )
         if existing_win is not None:
             wait_ms = 180 if existing_win.minimized else 80
-            async with self.scheduler.acquire_desktop_seat(
+            existing_win = await self._try_click_passwordless_entry(
                 task_id,
-                expected_hwnd=existing_win.hwnd,
+                existing_win,
+                app_query=app_query,
+                ready_window_substr=ready_window_substr,
+                entry_name=(entry.name if entry is not None else ""),
+                launched_target=(entry.target if entry is not None else ""),
                 wait_settled_ms=wait_ms,
-            ):
-                pass
+            )
             elapsed = time.perf_counter() - t0
             sent = False
             if notify_feishu and self.gateway is not None:
@@ -780,12 +943,15 @@ class AppLauncher:
 
                 if woken_win is not None:
                     wait_ms = 180 if woken_win.minimized else 80
-                    async with self.scheduler.acquire_desktop_seat(
+                    woken_win = await self._try_click_passwordless_entry(
                         f"{task_id}-t1-tray-focus",
-                        expected_hwnd=woken_win.hwnd,
+                        woken_win,
+                        app_query=app_query,
+                        ready_window_substr=ready_window_substr,
+                        entry_name=(entry.name if entry is not None else ""),
+                        launched_target=(entry.target if entry is not None else ""),
                         wait_settled_ms=wait_ms,
-                    ):
-                        pass
+                    )
                     elapsed = time.perf_counter() - t0
                     sent = False
                     if notify_feishu and self.gateway is not None:
@@ -966,6 +1132,18 @@ class AppLauncher:
                 detail=f"已拉起应用，但在 {effective_timeout_s:.0f}s 内未检测到主窗口「{watch_substr}」。",
                 activation_tier="tier2_direct" if launched_target else "",
             )
+
+        # Step 2.5: If the newly ready window is a passwordless one-click login splash, enter once safely
+        ready_win = await self._try_click_passwordless_entry(
+            f"{task_id}-t2-ready",
+            ready_win,
+            app_query=app_query,
+            ready_window_substr=ready_window_substr,
+            entry_name=(entry.name if entry is not None else ""),
+            launched_target=launched_target,
+            wait_settled_ms=80,
+            cold_start_recheck=True,
+        )
 
         # Step 3: Capture ready window screenshot and push to Feishu
         sent = False

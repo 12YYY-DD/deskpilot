@@ -54,16 +54,15 @@ class CommitCheckResult:
     handoff_verdict: GuardrailVerdict | None = None
 
 
-# Hard compliance boundary keywords (NEVER attempt bypass or auto-solve)
-HUMAN_HANDOFF_KEYWORDS: tuple[str, ...] = (
+# Hard compliance boundary keywords (ALWAYS 0-click hard stop, NEVER bypass)
+HARD_HANDOFF_KEYWORDS: tuple[str, ...] = (
     "扫码登录",
     "登录已过期",
     "请重新登录",
     "重新登录",
-    "登录新账号",
-    "切换账号",
-    "进入微信",
-    "登录微信",
+    "请在手机上确认",
+    "手机确认登录",
+    "请在手机微信上确认",
     "安全验证",
     "滑块验证",
     "拖动滑块",
@@ -79,6 +78,56 @@ HUMAN_HANDOFF_KEYWORDS: tuple[str, ...] = (
     "限时测验",
     "防作弊",
     "人脸核验",
+)
+
+# Account-switch links only trigger HUMAN_HANDOFF_GATE when NO clickable passwordless entry button coexists
+ACCOUNT_SWITCH_ONLY_KEYWORDS: tuple[str, ...] = (
+    "切换账号",
+    "登录新账号",
+)
+
+# Backward-compatible aggregate tuple
+HUMAN_HANDOFF_KEYWORDS: tuple[str, ...] = HARD_HANDOFF_KEYWORDS + ACCOUNT_SWITCH_ONLY_KEYWORDS
+
+# Credential input Edit markers -> always hard-stop HUMAN_HANDOFF_GATE (0 clicks)
+CREDENTIAL_EDIT_KEYWORDS: tuple[str, ...] = (
+    "密码",
+    "password",
+    "验证码",
+    "captcha",
+    "图形码",
+    "短信验证码",
+    "动态码",
+)
+
+# Passwordless one-click entry buttons (allowed ONLY when detect_human_handoff_gate is None)
+PASSWORDLESS_ENTRY_KEYWORDS: tuple[str, ...] = (
+    "进入微信",
+    "登录微信",
+    "快速登录",
+    "一键登录",
+    "进入qq",
+    "立即进入",
+    "继续登录",
+    "一键进入",
+    "continue as",
+)
+
+# Transient post-login / splash loading markers (non-blocking wait for main window handoff)
+TRANSITION_LOADING_KEYWORDS: tuple[str, ...] = (
+    "正在进入",
+    "正在登录",
+    "登录中",
+    "正在加载",
+    "加载中",
+    "正在连接",
+    "连接中",
+    "正在启动",
+    "初始化中",
+    "signing in",
+    "logging in",
+    "loading...",
+    "connecting",
 )
 
 # Red-light Chinese substrings (matched directly)
@@ -127,6 +176,18 @@ def _match_red_light_keyword(text: str) -> str:
     return ""
 
 
+def _find_raw_passwordless_button(elements: Sequence[UIElement]) -> UIElement | None:
+    for el in elements:
+        if not el.enabled or el.role not in ("Button", "Hyperlink", "Text"):
+            continue
+        low = (el.name or "").strip().lower()
+        if not low:
+            continue
+        if any(kw in low for kw in PASSWORDLESS_ENTRY_KEYWORDS):
+            return el
+    return None
+
+
 def detect_human_handoff_gate(
     window_title: str = "",
     elements: Sequence[UIElement] = (),
@@ -144,9 +205,10 @@ def detect_human_handoff_gate(
         if el.value:
             haystacks.append((f"uia_val:{el.role}", el.value))
 
+    # 1. Hard compliance/risk keywords -> ALWAYS 0-click hard stop
     for source, text in haystacks:
         low = text.lower()
-        for kw in HUMAN_HANDOFF_KEYWORDS:
+        for kw in HARD_HANDOFF_KEYWORDS:
             if kw.lower() in low:
                 return GuardrailVerdict(
                     level=RiskLevel.HUMAN_HANDOFF_GATE,
@@ -157,7 +219,78 @@ def detect_human_handoff_gate(
                     matched_rule="compliance_handoff_gate",
                     matched_keyword=kw,
                 )
+
+    # 2. Credential Edit control check (password / verification code input box -> ALWAYS 0-click hard stop)
+    for el in elements:
+        if not el.enabled or el.role != "Edit":
+            continue
+        combined = f"{el.name} {el.value}".lower()
+        for ckw in CREDENTIAL_EDIT_KEYWORDS:
+            if ckw in combined:
+                return GuardrailVerdict(
+                    level=RiskLevel.HUMAN_HANDOFF_GATE,
+                    reason=(
+                        f"检测到凭据输入控件（Edit 命中「{ckw}」）。"
+                        "依据 DeskPilot 安全红线，已立即停止全部自动点击并截图推送飞书交由人工处理。"
+                    ),
+                    matched_rule="credential_input_handoff_gate",
+                    matched_keyword=ckw,
+                    target_element=el,
+                )
+
+    # 3. Account-switch-only links -> trigger HUMAN_HANDOFF_GATE ONLY when no passwordless entry button coexists
+    if _find_raw_passwordless_button(elements) is None:
+        for source, text in haystacks:
+            low = text.lower()
+            for kw in ACCOUNT_SWITCH_ONLY_KEYWORDS:
+                if kw.lower() in low:
+                    return GuardrailVerdict(
+                        level=RiskLevel.HUMAN_HANDOFF_GATE,
+                        reason=(
+                            f"检测到账号切换/登录新账号门禁（来源={source}，命中关键词「{kw}」，无免密快捷入口）。"
+                            "依据 DeskPilot 安全红线，已立即停止全部自动点击并截图推送飞书交由人工处理。"
+                        ),
+                        matched_rule="account_switch_handoff_gate",
+                        matched_keyword=kw,
+                    )
     return None
+
+
+def find_passwordless_entry_button(
+    elements: Sequence[UIElement],
+    *,
+    window_title: str = "",
+) -> UIElement | None:
+    """Return a clickable passwordless one-click entry button ONLY when no handoff gate is present."""
+    if detect_human_handoff_gate(window_title=window_title, elements=elements) is not None:
+        return None
+    return _find_raw_passwordless_button(elements)
+
+
+def detect_transition_loading(
+    elements: Sequence[UIElement],
+    *,
+    window_title: str = "",
+) -> str:
+    """Pure read-only detector for transient login/splash loading windows.
+
+    Returns the matched transition loading keyword if present in window title or
+    visible UIA element name/value, otherwise returns "".
+    """
+    texts: list[str] = []
+    if window_title:
+        texts.append(window_title)
+    for el in elements:
+        if el.name:
+            texts.append(el.name)
+        if el.value:
+            texts.append(el.value)
+    for raw in texts:
+        low = raw.lower()
+        for kw in TRANSITION_LOADING_KEYWORDS:
+            if kw.lower() in low:
+                return kw
+    return ""
 
 
 def _is_chat_or_form_submit_key(action: dict[str, Any]) -> str:
@@ -212,6 +345,7 @@ def evaluate_action(
         "paste_text",
         "paste_image",
         "paste_files",
+        "clear_input",
         "set_volume",
         "scroll",
         "wait",

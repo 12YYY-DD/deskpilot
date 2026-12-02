@@ -376,9 +376,11 @@ class SystemDomainExecutor:
                             receive_id=receive_id, approval_timeout_s=approval_timeout_s,
                         )
                         if execution is None:
+                            st_code = "superseded" if reason == "__SUPERSEDED__" else "cancelled"
+                            st_msg = "已被新指令替代，旧高危命令审批已静默撤回。" if st_code == "superseded" else reason
                             return DomainExecResult(
-                                ok=False, domain="system", status="cancelled", summary=step_sum,
-                                detail=reason, primitive_used=prim,
+                                ok=False, domain="system", status=st_code, summary=step_sum,
+                                detail=st_msg, primitive_used=prim,
                             )
                         rc, stdout, stderr = execution
                     else:

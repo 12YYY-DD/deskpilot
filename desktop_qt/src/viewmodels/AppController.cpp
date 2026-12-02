@@ -1,5 +1,7 @@
 #include "viewmodels/AppController.h"
 
+#include <QCoreApplication>
+#include <QEventLoop>
 #include <QJsonArray>
 
 namespace deskpilot {
@@ -58,10 +60,11 @@ void AppController::startDaemon() {
 void AppController::stopDaemon() {
     if (m_ipc.isConnected()) {
         m_ipc.sendCommand(QStringLiteral("service_stop"));
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 60);
     }
     m_ipc.disconnectFromEndpoint();
     if (!m_externalMode) {
-        m_daemon.stopDaemon(2000);
+        m_daemon.stopDaemon(800);
     }
     m_snapshot.serviceState = QStringLiteral("stopped");
     m_snapshot.feishuWs = QStringLiteral("stopped");
@@ -206,10 +209,11 @@ void AppController::gracefulShutdown() {
     m_pollTimer.stop();
     if (m_ipc.isConnected() && !m_externalMode) {
         m_ipc.sendCommand(QStringLiteral("service_stop"));
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 60);
     }
     m_ipc.disconnectFromEndpoint();
     if (!m_externalMode) {
-        m_daemon.stopDaemon(1800);
+        m_daemon.stopDaemon(800);
     }
 }
 
@@ -238,6 +242,12 @@ void AppController::onEventReceived(qint64 seq, const QString& kind, const QStri
     if (kind == QLatin1String("approval_pending")) {
         m_snapshot.pendingApproval = ApprovalCardItem::fromJson(payload);
         emit snapshotUpdated(m_snapshot);
+    } else if (kind == QLatin1String("approval_cleared")) {
+        const QString tid = payload.value(QLatin1String("task_id")).toString();
+        if (tid.isEmpty() || m_snapshot.pendingApproval.taskId == tid) {
+            m_snapshot.pendingApproval = ApprovalCardItem{};
+            emit snapshotUpdated(m_snapshot);
+        }
     } else if (kind == QLatin1String("feishu_in") && payload.value(QLatin1String("msg_type")).toString() == QLatin1String("card_action")) {
         if (m_snapshot.pendingApproval.taskId == payload.value(QLatin1String("task_id")).toString()) {
             m_snapshot.pendingApproval = ApprovalCardItem{};

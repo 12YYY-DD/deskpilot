@@ -39,7 +39,9 @@ from deskpilot.guardrails import (
     RiskLevel,
     capture_red_box_preview,
     detect_human_handoff_gate,
+    detect_transition_loading,
     evaluate_action,
+    find_passwordless_entry_button,
     verify_before_commit_async,
 )
 from deskpilot.scheduler import ResourceLockScheduler
@@ -223,7 +225,7 @@ def _compute_safe_input_xy(rect: tuple[int, int, int, int]) -> tuple[int, int]:
     x1, y1, x2, y2 = rect
     w = max(1, x2 - x1)
     h = max(1, y2 - y1)
-    return (x1 + int(0.68 * w), y2 - max(65, min(95, int(0.12 * h))))
+    return (x1 + int(0.68 * w), y2 - max(75, min(115, int(0.14 * h))))
 
 
 def _build_virtual_send_box(rect: tuple[int, int, int, int], profile: IMAppProfile) -> UIElement:
@@ -434,6 +436,188 @@ class IMMessenger:
                     return win, ""
         return None, f"未找到或未能唤醒「{profile.canonical_name}」主窗口，请确认客户端已安装并登录。"
 
+    async def _ensure_post_entry_window_ready(
+        self,
+        task_id: str,
+        display_app: str,
+        hwnd: int,
+        was_minimized: bool,
+        owner_id: str,
+        *,
+        recipient: str,
+        max_wait_s: float = 12.0,
+        poll_interval_s: float = 0.35,
+    ) -> tuple[int, IMSendResult | None]:
+        """Pre-Phase-A handoff: handle passwordless one-click entry & wait for splash->main HWND handoff.
+
+        Never holds DesktopSeatLock during polling; never draws red boxes on transient loading splashes.
+        """
+        clicked_entry = False
+        need_wait_transition = False
+        old_hwnd = hwnd
+        old_rect: tuple[int, int, int, int] = (0, 0, 0, 0)
+        last_loading_kw = ""
+
+        # (a) Short DesktopSeatLock slice: inspect handoff gate, passwordless entry, or loading state
+        async with self.scheduler.acquire_desktop_seat(
+            f"{task_id}-pre-entry",
+            expected_hwnd=hwnd,
+            wait_settled_ms=220 if was_minimized else 0,
+        ) as seat:
+            snap = seat.snapshot
+            if snap is None:
+                return hwnd, None
+
+            old_rect = snap.rect
+            handoff = detect_human_handoff_gate(
+                window_title=snap.window_title, elements=snap.elements
+            )
+            if handoff is not None:
+                cap = await asyncio.to_thread(self.core.capture_screen, hwnd, None, "jpeg", 80)
+                if owner_id:
+                    await self.gateway.send_text_async(owner_id, f"⏸️ {handoff.reason}")
+                    await self.gateway.send_image_bytes_async(owner_id, cap.data)
+                return hwnd, IMSendResult(
+                    ok=False,
+                    status="human_handoff",
+                    recipient=recipient,
+                    app_name=display_app,
+                    target_hwnd=hwnd,
+                    window_title=snap.window_title,
+                    reason=handoff.reason,
+                )
+
+            entry_btn = find_passwordless_entry_button(
+                snap.elements, window_title=snap.window_title
+            )
+            if entry_btn is not None:
+                logger.info(
+                    "[IMMessenger] Clicking passwordless entry button '%s' (old_hwnd=%s)",
+                    entry_btn.name,
+                    hwnd,
+                )
+                await asyncio.to_thread(self.core.click, *entry_btn.center)
+                clicked_entry = True
+            else:
+                loading_kw = detect_transition_loading(
+                    snap.elements, window_title=snap.window_title
+                )
+                if loading_kw:
+                    need_wait_transition = True
+                    last_loading_kw = loading_kw
+        # <<< DesktopSeatLock RELEASED before any polling sleep! >>>
+
+        if not clicked_entry and not need_wait_transition:
+            return hwnd, None
+
+        # (b) Non-blocking wait loop (max 12.0s, 0.35s interval) for splash -> main window handoff
+        old_w = max(0, old_rect[2] - old_rect[0])
+        old_h = max(0, old_rect[3] - old_rect[1])
+        is_small_login_splash = old_w > 0 and old_h > 0 and (old_w < 520 or old_h < 420)
+        cur_hwnd = old_hwnd
+        last_cur_w = old_w
+        last_cur_h = old_h
+        last_has_edit = False
+        t_start = time.monotonic()
+        deadline = t_start + max(0.5, float(max_wait_s))
+
+        while time.monotonic() <= deadline:
+            await asyncio.sleep(poll_interval_s)
+            try:
+                wins = await asyncio.to_thread(self.core.list_windows)
+            except Exception:
+                wins = []
+
+            old_visible = any(w.hwnd == old_hwnd and not w.minimized for w in wins)
+            cand_win = self._find_im_window(wins, display_app, require_non_minimized=False)
+            if cand_win is not None and cand_win.hwnd != old_hwnd:
+                cw = max(0, cand_win.rect[2] - cand_win.rect[0])
+                ch = max(0, cand_win.rect[3] - cand_win.rect[1])
+                if (not old_visible) or (cw >= 520 and ch >= 380):
+                    if cur_hwnd != cand_win.hwnd:
+                        logger.info(
+                            "[IMMessenger] Detected post-entry HWND handoff: %s -> %s (%dx%d)",
+                            old_hwnd,
+                            cand_win.hwnd,
+                            cw,
+                            ch,
+                        )
+                    cur_hwnd = cand_win.hwnd
+            elif cur_hwnd == old_hwnd and not old_visible:
+                # Old login window just closed; wait for the new main window to register
+                continue
+
+            try:
+                snap_poll = await asyncio.to_thread(self.core.uia_snapshot, cur_hwnd, 80)
+            except Exception as exc:
+                logger.debug(
+                    "[IMMessenger] Read-only UIA poll on hwnd=%s failed (likely closing): %s",
+                    cur_hwnd,
+                    exc,
+                )
+                continue
+
+            handoff_poll = detect_human_handoff_gate(
+                window_title=snap_poll.window_title, elements=snap_poll.elements
+            )
+            if handoff_poll is not None:
+                cap = await asyncio.to_thread(self.core.capture_screen, cur_hwnd, None, "jpeg", 80)
+                if owner_id:
+                    await self.gateway.send_text_async(owner_id, f"⏸️ {handoff_poll.reason}")
+                    await self.gateway.send_image_bytes_async(owner_id, cap.data)
+                return cur_hwnd, IMSendResult(
+                    ok=False,
+                    status="human_handoff",
+                    recipient=recipient,
+                    app_name=display_app,
+                    target_hwnd=cur_hwnd,
+                    window_title=snap_poll.window_title,
+                    reason=handoff_poll.reason,
+                )
+
+            loading_kw = detect_transition_loading(
+                snap_poll.elements, window_title=snap_poll.window_title
+            )
+            entry_still = find_passwordless_entry_button(
+                snap_poll.elements, window_title=snap_poll.window_title
+            )
+            last_loading_kw = loading_kw
+            cur_w = max(0, snap_poll.rect[2] - snap_poll.rect[0])
+            cur_h = max(0, snap_poll.rect[3] - snap_poll.rect[1])
+            has_real_edit = _pick_chat_input_box(snap_poll) is not None
+            last_cur_w, last_cur_h, last_has_edit = cur_w, cur_h, has_real_edit
+
+            if not loading_kw and entry_still is None:
+                if cur_hwnd != old_hwnd:
+                    await asyncio.sleep(0.35)
+                    return cur_hwnd, None
+                expanded = (cur_w >= old_w + 150) or (cur_h >= old_h + 120)
+                if expanded or has_real_edit or (
+                    (not is_small_login_splash) and (time.monotonic() - t_start) >= 1.2
+                ):
+                    return cur_hwnd, None
+
+        stuck_on_small_splash = (
+            cur_hwnd == old_hwnd
+            and is_small_login_splash
+            and not (last_cur_w >= old_w + 150 or last_cur_h >= old_h + 120)
+            and not last_has_edit
+        )
+        if last_loading_kw or stuck_on_small_splash:
+            detail_kw = f"「{last_loading_kw}」过渡加载态" if last_loading_kw else "未展开的登录小窗状态"
+            return cur_hwnd, IMSendResult(
+                ok=False,
+                status="loading_timeout",
+                recipient=recipient,
+                app_name=display_app,
+                target_hwnd=cur_hwnd,
+                reason=(
+                    f"「{display_app}」在免密进入后持续处于{detail_kw}超过 "
+                    f"{max_wait_s:.0f}s，主窗口尚未就绪，已安全中止（未在登录小窗上搜索或画红框）。"
+                ),
+            )
+        return cur_hwnd, None
+
     async def send_message(
         self,
         task_id: str,
@@ -446,6 +630,7 @@ class IMMessenger:
         target_hwnd: int = 0,
         approval_timeout_s: float = 300.0,
         receive_id: str | None = None,
+        clear_existing_draft: bool = True,
     ) -> IMSendResult:
         profile = resolve_im_profile(app_name)
         display_app = app_name or profile.canonical_name
@@ -478,6 +663,18 @@ class IMMessenger:
             hwnd = win.hwnd
             was_minimized = win.minimized
 
+        # Pre-Phase-A: handle passwordless one-click entry & splash->main window HWND handoff
+        hwnd, pre_err = await self._ensure_post_entry_window_ready(
+            task_id,
+            display_app,
+            hwnd,
+            was_minimized,
+            owner_id,
+            recipient=recipient,
+        )
+        if pre_err is not None:
+            return pre_err
+
         # =====================================================================
         # Phase A (Short DesktopSeatLock slice): Inspect -> Draft -> Red-box preview -> RELEASE!
         # =====================================================================
@@ -491,7 +688,7 @@ class IMMessenger:
         async with self.scheduler.acquire_desktop_seat(
             task_id,
             expected_hwnd=hwnd,
-            wait_settled_ms=220 if was_minimized else 0,
+            wait_settled_ms=0,
         ) as seat:
             snap = seat.snapshot
             if snap is None:
@@ -504,7 +701,7 @@ class IMMessenger:
                     reason="无法抓取目标 IM 窗口 UIA 快照。",
                 )
 
-            # 1. Compliance / Login-expired / New-account-login / CAPTCHA gate check
+            # 1. Compliance / Login-expired / Credential-input / CAPTCHA gate check
             handoff = detect_human_handoff_gate(window_title=snap.window_title, elements=snap.elements)
             if handoff is not None:
                 cap = await asyncio.to_thread(self.core.capture_screen, hwnd, None, "jpeg", 80)
@@ -537,9 +734,16 @@ class IMMessenger:
                 else:
                     await asyncio.to_thread(self.core.focus_window, hwnd, 120)
                     await self._send_keys(profile.search_hotkey)
-                await asyncio.sleep(0.20)
+                await asyncio.sleep(0.15)
+                try:
+                    await self._send_keys(["ctrl", "a"])
+                    await asyncio.sleep(0.03)
+                    await self._send_keys(["backspace"])
+                    await asyncio.sleep(0.03)
+                except Exception:
+                    pass
                 await asyncio.to_thread(self.core.paste_text_atomic, recipient, True)
-                await asyncio.sleep(0.50)
+                await asyncio.sleep(0.65)
 
                 snap_search = await asyncio.to_thread(self.core.uia_snapshot, hwnd, 80)
                 match_item = snap_search.find_by_name(recipient, role="ListItem", exact=False)
@@ -548,7 +752,7 @@ class IMMessenger:
                     await asyncio.to_thread(self.core.click, mx, my)
                 else:
                     await asyncio.to_thread(self.core.key, "enter")
-                await asyncio.sleep(0.35)
+                await asyncio.sleep(0.40)
 
                 snap = await asyncio.to_thread(self.core.uia_snapshot, hwnd, 80)
                 handoff_post = detect_human_handoff_gate(
@@ -598,13 +802,24 @@ class IMMessenger:
                 else:
                     ix, iy = _compute_safe_input_xy(snap.rect)
                 await asyncio.to_thread(self.core.click, ix, iy)
-                await asyncio.sleep(0.08)
+                await asyncio.sleep(0.10)
+                if clear_existing_draft:
+                    try:
+                        for _ in range(2):
+                            await self._send_keys(["ctrl", "a"])
+                            await asyncio.sleep(0.05)
+                            await self._send_keys(["backspace"])
+                            await asyncio.sleep(0.05)
+                    except Exception:
+                        pass
                 if text:
                     await asyncio.to_thread(self.core.paste_text_atomic, text, True)
                 if image_bytes:
                     await asyncio.to_thread(self.core.paste_image_atomic, image_bytes, True)
                 if norm_files:
                     await asyncio.to_thread(self.core.paste_files_atomic, norm_files, True)
+                if image_bytes or norm_files:
+                    await asyncio.sleep(0.25)
 
                 snap = await asyncio.to_thread(self.core.uia_snapshot, hwnd, 80)
                 send_btn = _pick_send_button(snap)
@@ -716,6 +931,14 @@ class IMMessenger:
 
                 ix, iy = input_box.center
                 await asyncio.to_thread(self.core.click, ix, iy)
+                if clear_existing_draft:
+                    try:
+                        await self._send_keys(["ctrl", "a"])
+                        await asyncio.sleep(0.02)
+                        await self._send_keys(["backspace"])
+                        await asyncio.sleep(0.02)
+                    except Exception:
+                        pass
                 if text:
                     await asyncio.to_thread(self.core.paste_text_atomic, text, True)
                 if image_bytes:
@@ -792,6 +1015,18 @@ class IMMessenger:
                 approval_msg_id=msg_id,
             )
 
+        if decision.action.lower() == "superseded":
+            return IMSendResult(
+                ok=False,
+                status="superseded",
+                recipient=recipient,
+                app_name=display_app,
+                target_hwnd=hwnd,
+                window_title=original_title,
+                reason="已被新指令替代，旧待确认任务已静默撤回。",
+                approval_msg_id=msg_id,
+            )
+
         if decision.action.lower() not in ("approve", "confirm", "send", "ok"):
             return IMSendResult(
                 ok=False,
@@ -838,8 +1073,9 @@ class IMMessenger:
                 )
                 cx, cy = _compute_safe_input_xy(cur_rect)
                 await asyncio.to_thread(self.core.click, cx, cy)
+                await asyncio.sleep(0.08)
                 await self._send_keys(profile.send_hotkey)
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(0.30)
                 try:
                     cap_receipt = await asyncio.to_thread(
                         self.core.capture_screen, hwnd, None, "jpeg", 80

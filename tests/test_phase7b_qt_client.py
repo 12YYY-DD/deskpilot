@@ -149,11 +149,50 @@ async def test_gate2_qt_exe_live_ipc_smoke(qt_exe: Path) -> None:
                 f"stdout={out_b.decode(errors='replace')} stderr={err_b.decode(errors='replace')}"
             )
             assert snapshot_calls["n"] >= 1, "Qt6 DeskPilot.exe did not fetch get_snapshot from LocalIpcServer!"
+            # Verify 0 residual python.exe child processes belonging to exited DeskPilot.exe
+            import psutil
+
+            qt_pid = proc.pid
+            stray_children = []
+            for p in psutil.process_iter(["pid", "ppid", "name"]):
+                try:
+                    if p.info.get("ppid") == qt_pid and "python" in (p.info.get("name") or "").lower():
+                        stray_children.append(p.info["pid"])
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+            assert not stray_children, f"Residual python.exe child processes after DeskPilot.exe exit: {stray_children}"
         finally:
             await server.stop()
 
+    # 2b. Verify --parent-pid watchdog auto-exits child daemon when parent exits
+    parent_proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", "import time; time.sleep(0.35)",
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    child_code = "\n".join(
+        [
+            "import asyncio, sys",
+            f"sys.path.insert(0, {str(REPO_ROOT)!r})",
+            "from deskpilot.main import _start_parent_pid_watchdog",
+            "async def run():",
+            "    ev = asyncio.Event()",
+            f"    _start_parent_pid_watchdog({parent_proc.pid}, asyncio.get_running_loop(), ev)",
+            "    await asyncio.wait_for(ev.wait(), timeout=5.0)",
+            "asyncio.run(run())",
+        ]
+    )
+    child_proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-X", "utf8", "-B", "-s", "-E", "-c", child_code,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    await parent_proc.wait()
+    await asyncio.wait_for(child_proc.wait(), timeout=4.0)
+    assert child_proc.returncode == 0, f"parent-pid watchdog child failed with rc={child_proc.returncode}"
+
     print(
-        f"[Gate 2] Qt6 DeskPilot.exe live IPC smoke: auth+get_snapshot(calls={snapshot_calls['n']})+render+clean_exit(rc=0)=PASS -> PASS"
+        f"[Gate 2] Qt6 DeskPilot.exe live IPC smoke: auth+get_snapshot(calls={snapshot_calls['n']})+render+clean_exit(rc=0)+0_orphan+watchdog=PASS -> PASS"
     )
 
 

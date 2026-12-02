@@ -751,6 +751,7 @@ def test_gate4_autostart_xml_and_readme() -> None:
     restart_int = root.findtext("t:Settings/t:RestartOnFailure/t:Interval", default="", namespaces=ns)
     restart_cnt = root.findtext("t:Settings/t:RestartOnFailure/t:Count", default="", namespaces=ns)
     exec_cmd = root.findtext("t:Actions/t:Exec/t:Command", default="", namespaces=ns)
+    exec_args = root.findtext("t:Actions/t:Exec/t:Arguments", default="", namespaces=ns)
 
     assert logon_trigger is not None
     assert logon_type == "InteractiveToken", f"Expected InteractiveToken, got '{logon_type}'"
@@ -758,7 +759,9 @@ def test_gate4_autostart_xml_and_readme() -> None:
     assert disallow_batt == "false" and stop_batt == "false"
     assert exec_limit == "PT0S", f"Expected PT0S (no 72h kill), got '{exec_limit}'"
     assert restart_int == "PT1M" and restart_cnt == "3"
-    assert exec_cmd.endswith("python.exe")
+    assert exec_cmd.lower().endswith(("deskpilot.exe", "python.exe")), f"Unexpected exec_cmd: '{exec_cmd}'"
+    assert exec_cmd.lower().endswith("deskpilot.exe"), f"Default DryRun MUST point to DeskPilot.exe, got '{exec_cmd}'"
+    assert "--start-minimized" in exec_args, f"Default DesktopClient mode MUST pass --start-minimized, got '{exec_args}'"
 
     # Verify README.md completeness
     readme_path = REPO_ROOT / "README.md"

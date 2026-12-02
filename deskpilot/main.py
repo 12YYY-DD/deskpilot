@@ -9,15 +9,20 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ctypes
 import logging
 import os
 import shutil
 import signal
 import subprocess
 import sys
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+import psutil
 
 from deskpilot.config import (
     ConfigLoadError,
@@ -45,6 +50,159 @@ _REPO_TARGET_PHRASES: tuple[str, ...] = (
     "当前仓库",
     "本仓库",
 )
+
+
+_CANCEL_PENDING_EXACT: frozenset[str] = frozenset(
+    {"取消", "算了", "别发了", "不用发了", "不发了", "停止", "中止", "中止任务", "取消任务"}
+)
+
+_MEDIA_REF_CUES: tuple[str, ...] = (
+    "刚才",
+    "刚刚",
+    "上一轮",
+    "那张",
+    "那个",
+    "下的图",
+    "下载的",
+    "再发",
+    "重发",
+    "截图",
+    "图片",
+    "把汉字删了",
+    "只发图",
+    "删掉文字",
+    "去掉文字",
+)
+
+_IM_CONTROL_ONLY_PHRASES: tuple[str, ...] = (
+    "把汉字删了",
+    "把文字删了",
+    "删掉文字",
+    "去掉文字",
+    "只发图",
+    "只发图片",
+    "现在再发一次",
+    "再发一次",
+    "重发一次",
+    "重新发",
+)
+
+_FULLSCREEN_SCREENSHOT_HINTS: frozenset[str] = frozenset(
+    {"", "桌面", "全屏", "屏幕", "当前画面", "当前屏幕", "system", "desktop", "screen", "fullscreen"}
+)
+
+
+def _start_parent_pid_watchdog(
+    parent_pid: int,
+    loop: asyncio.AbstractEventLoop,
+    stop_event: asyncio.Event,
+) -> threading.Thread | None:
+    """Watch parent UI PID on Windows via Win32 OpenProcess + WaitForSingleObject; exit cleanly if parent dies."""
+    if int(parent_pid) <= 0 or sys.platform != "win32":
+        return None
+
+    def _watch() -> None:
+        SYNCHRONIZE = 0x00100000
+        INFINITE = 0xFFFFFFFF
+        kernel32 = ctypes.windll.kernel32
+        h_proc = kernel32.OpenProcess(SYNCHRONIZE, False, int(parent_pid))
+        if h_proc:
+            try:
+                kernel32.WaitForSingleObject(h_proc, INFINITE)
+            finally:
+                kernel32.CloseHandle(h_proc)
+        logger.info("[DaemonWatchdog] Parent PID %d exited; triggering daemon shutdown.", parent_pid)
+        try:
+            loop.call_soon_threadsafe(stop_event.set)
+        except Exception:
+            pass
+        time.sleep(2.0)
+        os._exit(0)
+
+    t = threading.Thread(target=_watch, name="deskpilot-parent-watchdog", daemon=True)
+    t.start()
+    return t
+
+
+def _is_deskpilot_daemon_cmdline(cmdline_list: list[str] | None) -> bool:
+    if not cmdline_list:
+        return False
+    low = " ".join(cmdline_list).lower()
+    if "--check" in low:
+        return False
+    if "deskpilot.main" not in low:
+        return False
+    return ("--ipc-port" in low) or ("-m deskpilot.main" in low)
+
+
+def _terminate_orphan_process(proc: psutil.Process) -> None:
+    try:
+        logger.warning(
+            "[DaemonPidfile] Terminating stale orphan DeskPilot daemon pid=%d",
+            proc.pid,
+        )
+        proc.terminate()
+        try:
+            proc.wait(timeout=1.5)
+        except psutil.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=1.0)
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+        pass
+
+
+def _acquire_daemon_pidfile(logs_dir: Path) -> Path:
+    """Single-instance orphan cleanup for daemon mode: cleans both --ipc-port and bare -m deskpilot.main processes."""
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    pid_path = logs_dir / "daemon.pid"
+    cur_pid = os.getpid()
+    seen_pids: set[int] = {cur_pid}
+
+    if pid_path.is_file():
+        try:
+            old_pid = int(pid_path.read_text(encoding="utf-8").strip())
+        except Exception:
+            old_pid = 0
+        if old_pid > 0 and old_pid not in seen_pids:
+            seen_pids.add(old_pid)
+            try:
+                proc = psutil.Process(old_pid)
+                if _is_deskpilot_daemon_cmdline(proc.cmdline()):
+                    _terminate_orphan_process(proc)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+                pass
+
+    # Also scan for any stray bare `python.exe ... -m deskpilot.main` or `--ipc-port` daemon instances
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            pid = int(proc.info.get("pid") or 0)
+            if pid <= 0 or pid in seen_pids:
+                continue
+            pname = (proc.info.get("name") or "").lower()
+            if "python" not in pname:
+                continue
+            if _is_deskpilot_daemon_cmdline(proc.info.get("cmdline")):
+                seen_pids.add(pid)
+                _terminate_orphan_process(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+            continue
+
+    try:
+        pid_path.write_text(str(cur_pid), encoding="utf-8")
+    except OSError as exc:
+        logger.debug("[DaemonPidfile] Failed writing %s: %s", pid_path, exc)
+    return pid_path
+
+
+def _release_daemon_pidfile(pid_path: Path | None) -> None:
+    if pid_path is None or not pid_path.is_file():
+        return
+    try:
+        recorded = int(pid_path.read_text(encoding="utf-8").strip())
+        if recorded == os.getpid():
+            pid_path.unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 def _should_target_deskpilot_repo(text: str) -> bool:
@@ -308,13 +466,48 @@ class DeskPilotApp:
             if not command_text:
                 return
 
+            # Live Steering: pure cancellation stops any pending approvals immediately
+            clean_cmd = command_text.strip(" 。！!？?，,")
+            if clean_cmd in _CANCEL_PENDING_EXACT:
+                cleared = self.gateway.cancel_pending_approvals("cancelled_by_owner")
+                reply_txt = (
+                    f"⏹️ 已取消当前待确认任务（共 {len(cleared)} 项）。"
+                    if cleared
+                    else "⏹️ 当前没有待确认任务。"
+                )
+                if owner_id:
+                    await self.gateway.send_text_async(owner_id, reply_txt)
+                return
+
             # If a Phase 4 blackboard job is awaiting owner revision feedback, route voice/text directly
             if self._try_route_revision_feedback(owner_id, command_text):
                 await self.gateway.send_text_async(owner_id, "📝 已收到修改意见，正在写入黑板并驱动新一轮 Antigravity 打磨…")
                 return
 
             hist_obj = getattr(self, "history", None)
+            sup_note = ""
+
+            # Live Steering / Supersede: cancel pending approvals FIRST so superseded batch finishes add_turn()
+            if (
+                self.splitter.try_fast_split(command_text) is None
+                and getattr(self.gateway, "pending_approval_count", 0) > 0
+            ):
+                superseded_list = self.gateway.cancel_pending_approvals("superseded")
+                if superseded_list:
+                    await asyncio.sleep(0.05)
+                    sup_lines = [
+                        f"- 已撤回待确认任务 {item['task_id']}：{item['summary'][:160]}"
+                        for item in superseded_list
+                    ]
+                    sup_note = (
+                        "【刚刚撤回改单的待确认任务（用户当前指令是对该任务的修改或替代）】\n"
+                        + "\n".join(sup_lines)
+                    )
+
             recent_hist = hist_obj.format_history() if hist_obj is not None else ""
+            if sup_note:
+                recent_hist = f"{recent_hist}\n\n{sup_note}".strip() if recent_hist else sup_note
+
             if recent_hist:
                 subtasks = await self.splitter.split(
                     command_text, image_bytes=image_bytes, recent_history=recent_hist
@@ -364,6 +557,24 @@ class DeskPilotApp:
             )
         )
 
+        clean_cmd = command_text.strip(" 。！!？?，,")
+        if clean_cmd in _CANCEL_PENDING_EXACT:
+            cleared = self.gateway.cancel_pending_approvals("cancelled_by_owner")
+            reply_txt = (
+                f"⏹️ 已取消当前待确认任务（共 {len(cleared)} 项）。"
+                if cleared
+                else "⏹️ 当前没有待确认任务。"
+            )
+            if can_send_feishu:
+                try:
+                    await self.gateway.send_text_async(owner_id, reply_txt)
+                except Exception:
+                    if eb is not None:
+                        eb.emit("feishu_out", msg_type="text", text=reply_txt, source="desktop_ui")
+            elif eb is not None:
+                eb.emit("feishu_out", msg_type="text", text=reply_txt, source="desktop_ui")
+            return ["cancelled_pending"]
+
         if self._try_route_revision_feedback(owner_id or "local_desktop_owner", command_text):
             note = "📝 已收到修改意见，正在写入黑板并驱动新一轮 Antigravity 打磨…"
             if can_send_feishu:
@@ -377,7 +588,27 @@ class DeskPilotApp:
             return ["revision_routed"]
 
         hist_obj = getattr(self, "history", None)
+        sup_note = ""
+        if (
+            self.splitter.try_fast_split(command_text) is None
+            and getattr(self.gateway, "pending_approval_count", 0) > 0
+        ):
+            superseded_list = self.gateway.cancel_pending_approvals("superseded")
+            if superseded_list:
+                await asyncio.sleep(0.05)
+                sup_lines = [
+                    f"- 已撤回待确认任务 {item['task_id']}：{item['summary'][:160]}"
+                    for item in superseded_list
+                ]
+                sup_note = (
+                    "【刚刚撤回改单的待确认任务（用户当前指令是对该任务的修改或替代）】\n"
+                    + "\n".join(sup_lines)
+                )
+
         recent_hist = hist_obj.format_history() if hist_obj is not None else ""
+        if sup_note:
+            recent_hist = f"{recent_hist}\n\n{sup_note}".strip() if recent_hist else sup_note
+
         if recent_hist:
             subtasks = await self.splitter.split(command_text, recent_history=recent_hist)
         else:
@@ -426,12 +657,44 @@ class DeskPilotApp:
         hist_ref_files: list[Path] = []
         if not upstream_files and hist_obj is not None:
             ref_low = (spec.raw_text or spec.summary or "").lower()
-            if any(k in ref_low for k in ("刚才", "刚刚", "上一轮", "那张", "那个", "下的图", "下载的")):
+            if any(k in ref_low for k in _MEDIA_REF_CUES):
                 hist_ref_files = hist_obj.latest_files()
                 upstream_files = list(hist_ref_files)
 
         if spec.intent == "screenshot":
-            cap = await asyncio.to_thread(self.core.capture_screen, 0, None, "jpeg", 82)
+            target_hwnd = 0
+            target_hint = (spec.target or str(spec.params.get("target") or "")).strip()
+            is_explicit_window = bool(target_hint) and (target_hint.lower() not in _FULLSCREEN_SCREENSHOT_HINTS)
+            if is_explicit_window:
+                try:
+                    from deskpilot.stage_runner import _resolve_target_window
+
+                    resolved_win = await asyncio.to_thread(
+                        _resolve_target_window,
+                        self.core,
+                        target_hint,
+                        strict_hint_only=True,
+                    )
+                    if resolved_win is not None and resolved_win.hwnd != 0:
+                        target_hwnd = resolved_win.hwnd
+                except Exception:
+                    target_hwnd = 0
+
+            if target_hwnd != 0:
+                async with self.scheduler.acquire_desktop_seat(
+                    f"{spec.task_id}-focus",
+                    expected_hwnd=target_hwnd,
+                    wait_settled_ms=260,
+                    take_snapshot=False,
+                ):
+                    cap = await asyncio.to_thread(self.core.capture_screen, target_hwnd, None, "jpeg", 82)
+            else:
+                if is_explicit_window and owner_id:
+                    await self.gateway.send_text_async(
+                        owner_id,
+                        f"⚠️ 未找到匹配「{target_hint}」的可见窗口，已改截当前全屏画面：",
+                    )
+                cap = await asyncio.to_thread(self.core.capture_screen, 0, None, "jpeg", 82)
             saved_path: Path | None = None
             try:
                 cap_dir = self.config.paths.resolved_captures_dir()
@@ -449,7 +712,7 @@ class DeskPilotApp:
                 intent=spec.intent,
                 summary=spec.summary,
                 ok=True,
-                output_note=f"已截取桌面画面（{saved_path or '内存'}）",
+                output_note=f"已截取{'窗口「' + target_hint + '」' if target_hwnd else '桌面画面'}（{saved_path or '内存'}）",
                 screenshot_path=saved_path,
                 image_bytes=cap.data,
             )
@@ -506,7 +769,7 @@ class DeskPilotApp:
                 extracted_texts=res.extracted_texts,
                 files=res.files,
             )
-            if owner_id:
+            if owner_id and res.status != "superseded":
                 icon = "⚙️" if res.ok else "⚠️"
                 await self.gateway.send_text_async(owner_id, f"{icon} [系统] {res.detail}")
             return res
@@ -581,15 +844,6 @@ class DeskPilotApp:
             if not recipient:
                 recipient = raw_rec
 
-            msg_text = str(
-                spec.params.get("text")
-                or spec.params.get("content")
-                or spec.params.get("message")
-                or ""
-            ).strip()
-            if not msg_text:
-                msg_text = raw_body or str(spec.params.get("instruction") or spec.raw_text).strip()
-
             if not recipient:
                 reason = f"未明确识别「{app_name}」收件人，请补充联系人姓名后重试。"
                 if owner_id:
@@ -606,6 +860,34 @@ class DeskPilotApp:
             attach_img = spec.image_bytes or (
                 tracker.context_pool.latest_image_bytes() if (spec.depends_on_prev and not attach_files) else None
             )
+
+            # Strict Control / Payload separation: NEVER leak control instructions ("把汉字删了/再发一次") as chat body!
+            has_explicit_text_key = any(k in spec.params for k in ("text", "content", "message"))
+            param_text = str(
+                spec.params.get("text")
+                or spec.params.get("content")
+                or spec.params.get("message")
+                or ""
+            ).strip()
+            if has_explicit_text_key:
+                msg_text = param_text
+            elif attach_files or attach_img:
+                cand_body = raw_body.strip() if raw_rec else ""
+                has_quoted_payload = any(q in cand_body for q in ('"', "'", "「", "」", "“", "”"))
+                is_edit_control = (not has_quoted_payload) and any(
+                    k in cand_body for k in ("删", "清空", "去掉", "只发", "再发", "重发")
+                )
+                if (
+                    cand_body
+                    and not is_edit_control
+                    and not any(ctrl in cand_body for ctrl in _IM_CONTROL_ONLY_PHRASES)
+                ):
+                    msg_text = cand_body
+                else:
+                    msg_text = ""
+            else:
+                msg_text = raw_body or str(spec.params.get("instruction") or spec.raw_text).strip()
+
             res = await self.im_messenger.send_message(
                 spec.task_id,
                 app_name=app_name,
@@ -625,7 +907,7 @@ class DeskPilotApp:
                 output_note=res.reason,
                 files=attach_files,
             )
-            if owner_id:
+            if owner_id and res.status != "superseded":
                 if not res.ok:
                     await self.gateway.send_text_async(
                         owner_id, f"⚠️ {res.app_name}消息未发出：{res.reason}"
@@ -806,7 +1088,7 @@ class DeskPilotApp:
             output_note=res.reason,
             extracted_texts=res.extracted_texts,
         )
-        if owner_id:
+        if owner_id and res.status != "superseded":
             await self.gateway.send_text_async(
                 owner_id,
                 f"🖥️ 桌面任务「{spec.summary}」结束（状态={res.status}，步数={res.steps_taken}）：{res.reason}",
@@ -822,13 +1104,22 @@ class DeskPilotApp:
         ipc_port: int = 0,
         ipc_token: str | None = None,
         config_path: str | Path | None = None,
+        parent_pid: int = 0,
     ) -> None:
         eb = getattr(self, "event_bus", None)
         if eb is not None:
             eb.emit("service_state", component="daemon", state="starting", detail="正在初始化 DeskCore 与飞书网关…")
 
+        pidfile_path: Path | None = None
+        if int(ipc_port) > 0:
+            pidfile_path = _acquire_daemon_pidfile(Path("logs"))
+
         self.core.init(enable_takeover_hook=True)
         loop = asyncio.get_running_loop()
+        active_stop = stop_event or asyncio.Event()
+        if int(parent_pid) > 0:
+            _start_parent_pid_watchdog(int(parent_pid), loop, active_stop)
+
         self.gateway.set_main_loop(loop)
         if start_feishu_ws:
             try:
@@ -836,9 +1127,9 @@ class DeskPilotApp:
             except Exception as exc:
                 if eb is not None:
                     eb.emit("service_state", component="feishu_ws", state="error", detail=str(exc))
+                _release_daemon_pidfile(pidfile_path)
                 raise
 
-        active_stop = stop_event or asyncio.Event()
         ipc_server = None
         detach_mirror = None
         if int(ipc_port) > 0:
@@ -888,6 +1179,7 @@ class DeskPilotApp:
                 detach_mirror()
             self.gateway.stop()
             self.core.shutdown()
+            _release_daemon_pidfile(pidfile_path)
             if eb is not None:
                 eb.emit("service_state", component="daemon", state="stopped", detail="服务已优雅停止")
             logger.info("DeskPilot daemon stopped cleanly.")
@@ -930,6 +1222,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", action="store_true", help="Run non-blocking startup self-check and exit")
     parser.add_argument("--ipc-port", type=int, default=0, help="Enable loopback 127.0.0.1 WebSocket IPC on port (0=off)")
     parser.add_argument("--ipc-token-env", default="", help="Env var name holding IPC auth token")
+    parser.add_argument("--parent-pid", type=int, default=0, help="Parent UI PID to watch; daemon exits if parent dies")
     args = parser.parse_args(argv)
 
     _configure_logging("INFO")
@@ -951,6 +1244,7 @@ def main(argv: list[str] | None = None) -> int:
             ipc_port=int(args.ipc_port),
             ipc_token=ipc_tok,
             config_path=args.config,
+            parent_pid=int(args.parent_pid),
         )
     )
     return 0

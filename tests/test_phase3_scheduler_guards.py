@@ -1033,18 +1033,32 @@ async def test_gate4_guardrails_and_misdelivery(
     )
     assert green_v.level == RiskLevel.GREEN_LIGHT
 
-    # 4b. HUMAN_HANDOFF_GATE 100% hard-stop coverage
+    # 4b. HUMAN_HANDOFF_GATE 100% hard-stop vs passwordless one-click entry dual assertion
+    from deskpilot.guardrails import find_passwordless_entry_button
+
+    for title, els in (
+        ("微信", [UIElement(1, "Button", "进入微信", "", (0, 0, 120, 36))]),
+        ("QQ", [UIElement(2, "Button", "快速登录", "", (0, 0, 120, 36))]),
+    ):
+        assert detect_human_handoff_gate(window_title=title, elements=els) is None, (
+            f"Passwordless one-click entry MUST NOT trigger hard handoff: {title}/{els}"
+        )
+        btn_pl = find_passwordless_entry_button(els, window_title=title)
+        assert btn_pl is not None and btn_pl.id == els[0].id
+
     handoff_cases = [
         ("安全验证 - 请拖动滑块验证", []),
         ("微信", [UIElement(1, "Text", "请使用手机扫码登录", "", (0, 0, 100, 20))]),
         ("微信", [UIElement(1, "Button", "登录新账号", "", (0, 0, 100, 20))]),
-        ("微信", [UIElement(1, "Button", "进入微信", "", (0, 0, 100, 20))]),
+        ("微信", [UIElement(1, "Text", "请在手机上确认", "", (0, 0, 140, 24))]),
+        ("登录", [UIElement(1, "Edit", "请输入密码", "", (0, 0, 180, 30)), UIElement(2, "Button", "快速登录", "", (0, 40, 120, 70))]),
         ("学习通 - 闭卷考试（监考模式已开启）", []),
         ("Verify Human - Cloudflare Turnstile CAPTCHA", []),
     ]
     for title, els in handoff_cases:
         hv = detect_human_handoff_gate(window_title=title, elements=els)
         assert hv is not None and hv.level == RiskLevel.HUMAN_HANDOFF_GATE, f"Missed handoff for {title}"
+        assert find_passwordless_entry_button(els, window_title=title) is None
 
     # 4c. Cross-process WeChat Anti-Misdelivery Guard (Mid-approval chat switch: 张三 -> 项目大群)
     loop = asyncio.get_running_loop()

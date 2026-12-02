@@ -270,6 +270,9 @@ class ConversationHistory:
         files: list[Path] = []
         if pool is not None:
             for rec in pool.records:
+                rec_files = list(rec.files)
+                if rec.screenshot_path is not None and rec.screenshot_path not in rec_files:
+                    rec_files.append(rec.screenshot_path)
                 steps.append(
                     {
                         "domain": rec.domain,
@@ -278,10 +281,10 @@ class ConversationHistory:
                         "ok": rec.ok,
                         "output": rec.output_note,
                         "window_title": rec.window_title,
-                        "files": [str(p) for p in rec.files],
+                        "files": [str(p) for p in rec_files],
                     }
                 )
-                for p in rec.files:
+                for p in rec_files:
                     if p not in files:
                         files.append(p)
         turn = ConversationTurn(
@@ -1179,6 +1182,10 @@ class ResourceLockScheduler:
                     if res_status in ("cancelled",):
                         await tracker.update(
                             spec.task_id, icon="⏹️", status="已取消", detail=res_reason
+                        )
+                    elif res_status == "superseded":
+                        await tracker.update(
+                            spec.task_id, icon="🔄", status="已撤回改单", detail=res_reason
                         )
                     elif res_status == "human_handoff":
                         await tracker.update(

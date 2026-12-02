@@ -685,6 +685,12 @@ class DeskPilotDesktopUI:
                 self._append_feed(ev.time_str, "sys", "[进度卡]", str(p.get("title") or "任务进度更新"))
         elif ev.kind == "approval_pending":
             self._show_pending_approval(p)
+        elif ev.kind == "approval_cleared":
+            cleared_tid = str(p.get("task_id") or "")
+            if self._pending_approval and (
+                not cleared_tid or self._pending_approval.get("task_id") == cleared_tid
+            ):
+                self._hide_pending_approval()
         elif ev.kind == "service_state":
             comp = str(p.get("component") or "daemon")
             st = str(p.get("state") or "stopped")

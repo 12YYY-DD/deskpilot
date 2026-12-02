@@ -187,12 +187,15 @@ class LocalIpcServer:
         self._clients.clear()
         for ws in clients:
             try:
-                await ws.close(1001, "Server shutting down")
+                await asyncio.wait_for(ws.close(1001, "Server shutting down"), timeout=0.25)
             except Exception:
                 pass
         if self._server is not None:
             self._server.close()
-            await self._server.wait_closed()
+            try:
+                await asyncio.wait_for(self._server.wait_closed(), timeout=0.25)
+            except Exception:
+                pass
             self._server = None
         self.mirror.write_snapshot(self.build_snapshot())
 
@@ -211,6 +214,12 @@ class LocalIpcServer:
                 self._feishu_ws_state = st
         elif ev.kind == "approval_pending":
             self._pending_approval = dict(p)
+        elif ev.kind == "approval_cleared":
+            cleared_tid = str(p.get("task_id") or "")
+            if self._pending_approval and (
+                not cleared_tid or self._pending_approval.get("task_id") == cleared_tid
+            ):
+                self._pending_approval = None
         elif ev.kind == "feishu_in" and p.get("msg_type") == "card_action":
             if self._pending_approval and self._pending_approval.get("task_id") == p.get("task_id"):
                 self._pending_approval = None
@@ -618,6 +627,12 @@ def attach_diagnostic_mirror(
                 helper._feishu_ws_state = st
         elif ev.kind == "approval_pending":
             helper._pending_approval = dict(p)
+        elif ev.kind == "approval_cleared":
+            cleared_tid = str(p.get("task_id") or "")
+            if helper._pending_approval and (
+                not cleared_tid or helper._pending_approval.get("task_id") == cleared_tid
+            ):
+                helper._pending_approval = None
         elif ev.kind == "feishu_in" and p.get("msg_type") == "card_action":
             if helper._pending_approval and helper._pending_approval.get("task_id") == p.get("task_id"):
                 helper._pending_approval = None

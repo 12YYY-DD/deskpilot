@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 STEP_ACTION_SYSTEM_PROMPT = (
     "你是 DeskPilot 桌面执行员。每步你会同时看到当前活跃窗口的 UIA 控件列表与带 C++ [id] 框及 0.1~0.9 坐标标尺网格的实时截图，请输出严格 JSON 单步动作。\n"
     "允许的 action.type：\n"
-    "- 左手键鼠：click, right_click, double_click, set_slider, drag, scroll, paste_text, paste_files, key, hotkey, capture_window, wait\n"
+    "- 左手键鼠：click, right_click, double_click, set_slider, drag, scroll, clear_input, paste_text, paste_files, key, hotkey, capture_window, wait\n"
     "  paste_text 支持可选字段 \"replace\":true，先 Ctrl+A 全选输入框原有文字，再原子粘贴覆盖，适用于另存为文件名框或地址栏。\n"
     "- 右手受控终端：shell（PowerShell 命令，受第 4 层红绿灯守门）\n"
     "- 控制流：done, handoff\n"
@@ -49,7 +49,8 @@ STEP_ACTION_SYSTEM_PROMPT = (
     "保留原文件名扩展名（如 .jpg/.png/.pdf），先对「文件名:」Edit 执行 "
     '{"type":"paste_text","element_id":<文件名Edit的id>,"text":"<专属目录绝对路径>\\\\<文件名>","replace":true}。'
     "没有 element_id 时改用文件名框截图比例坐标 rx, ry。下一步核对框内完整路径后再按 {\"type\":\"key\",\"key\":\"enter\"} 或点击「保存(S)」。\n"
-    "4. 严禁按 win/lwin/rwin/meta 键唤起开始菜单！若提示上一动作后画面无变化，严禁重复相同无效动作，必须立刻临场换招（改点比例坐标、右键、快捷键或 shell）。\n"
+    "4. 输入覆盖铁律：凡用户指令含删除/删了/去掉/清空/重写/改成/替换等修正语义时，必须先用 clear_input 或 paste_text(..., replace=true) 彻底清空目标输入框已有内容再按最新完整目标重新输入，严禁在旧草稿上追加！\n"
+    "5. 严禁按 win/lwin/rwin/meta 键唤起开始菜单！若提示上一动作后画面无变化，严禁重复相同无效动作，必须立刻临场换招（改点比例坐标、右键、快捷键或 shell）。\n"
     "5. 禁止自行绕过登录/扫码/验证码/考试监考，遇此类页面立刻返回 {\"done\":false,\"action\":{\"type\":\"handoff\",\"reason\":\"...\"}}。\n"
     "6. 涉及发送/提交/删除/付款或高危 shell 命令时正常输出目标，由第 4 层红绿灯护栏拦截审批。\n"
     "7. 输出严格 JSON：{\"thought\":\"...\",\"done\":false,\"action\":{\"type\":\"click\",\"element_id\":1,\"target_name\":\"...\"}}。"
@@ -65,7 +66,8 @@ INTENT_SPLITTER_SYSTEM_PROMPT = (
     "2. domain=\"web\"（intent=\"web_task\"，target=\"Microsoft Edge\"）：任何网站访问、网页搜索、在线看视频、网页下载资源或保存图片到本地（params 可选含 url/query/goal）。"
     "【同域连续动作聚合铁律】同一浏览器内连续完成的动作（如「去网页看视频并且把视频下载到本地」「去搜风景图并下载到本地」）必须合并为单个 web_task 事件，严禁切碎！\n"
     "3. domain=\"software\"：本地桌面软件与游戏操控（launch_app、send_im、antigravity、gui_task、complex_job）：\n"
-    "   - send_im 示例：{\"domain\":\"software\",\"intent\":\"send_im\",\"target\":\"微信\",\"summary\":\"在微信给小高同学发消息\",\"depends_on_prev\":false,\"params\":{\"app\":\"微信\",\"recipient\":\"小高同学\",\"text\":\"...\"}}；\n"
+    "   - send_im 示例：{\"domain\":\"software\",\"intent\":\"send_im\",\"target\":\"微信\",\"summary\":\"在微信给小高同学发消息\",\"depends_on_prev\":false,\"params\":{\"app\":\"微信\",\"recipient\":\"小高同学\",\"text\":\"...\"}}；"
+    "若用户仅发图片/文件、或要求「把汉字删了/只发图/清空文字」，params.text 必须输出空字符串 \"\"（严禁把控制指令原话填进 text）；凡含删除/清空/重写/修改语义时，应结合上下文输出干净的最终目标。\n"
     "   - launch_app 的 params 含 app_name；若紧接着操作刚打开的应用（如「打开网易云并播放音乐」「打开记事本并截图」），后续任务必须设 \"depends_on_prev\":true；\n"
     "   - antigravity 的 params 含 prompt/mode(cli|window)。\n"
     "   - 普通智能体委派（让智能体、交给 GPT、让 ChatGPT）使用 domain=software, intent=chatgpt, target=ChatGPT，params.prompt 为任务正文，默认开启独立新对话。仅用户明确要求继续已委派任务时设置 params.continue_task=true。仅明确点名 Antigravity/AGY 才使用 antigravity。\n"
