@@ -284,6 +284,25 @@ class WindowsDesktopDriver(DeviceDriver):
                     },
                 },
             },
+            {
+                "type": "function",
+                "function": {
+                    "name": "save_screenshot",
+                    "description": (
+                        "使用 DPI 感知、0 MB 显存原生引擎截取完整无裁边的高清 PNG/JPEG 并保存至指定本地路径 path。"
+                        "需要保存屏幕或指定窗口截图作为交付物时优先调用此工具，严禁自己写 PowerShell Graphics.CopyFromScreen。"
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "description": "保存目标路径（如 E:\\deskpilot\\outputs\\deliverables\\...\\shot.png）"},
+                            "scope": {"type": "string", "enum": ["full", "window"], "default": "full"},
+                            "target_hint": {"type": "string", "description": "当 scope='window' 时的窗口名关键词"},
+                        },
+                        "required": ["path"],
+                    },
+                },
+            },
         ]
 
     def find_window_strict(self, windows: Sequence[WindowEntry], target_hint: str) -> WindowEntry | None:
@@ -664,6 +683,49 @@ class WindowsDesktopDriver(DeviceDriver):
                     "eof": eof,
                     "content": chunk,
                 },
+            )
+
+        if name == "save_screenshot":
+            raw_path = str(args.get("path") or "").strip()
+            if not raw_path:
+                return ToolExecResult(ok=False, summary="save_screenshot 失败：path 不能为空。")
+            scope = str(args.get("scope") or "full")
+            hint = str(args.get("target_hint") or "")
+            frame = await self.observe_screen(scope=scope, target_hint=hint, include_uia=False)
+            out_path = Path(raw_path)
+            try:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                if out_path.suffix.lower() == ".png":
+                    import io as _io
+                    from PIL import Image as _Image
+
+                    def _save_png(raw_bytes: bytes, dest: Path) -> None:
+                        with _Image.open(_io.BytesIO(raw_bytes)) as im:
+                            im.convert("RGB").save(dest, format="PNG")
+
+                    await asyncio.to_thread(_save_png, frame.jpeg_bytes, out_path)
+                else:
+                    await asyncio.to_thread(out_path.write_bytes, frame.jpeg_bytes)
+                size_bytes = out_path.stat().st_size
+            except Exception as exc:
+                return ToolExecResult(ok=False, summary=f"save_screenshot 写盘失败：{exc}")
+
+            return ToolExecResult(
+                ok=True,
+                summary=(
+                    f"已保存完整无裁边高清截图至 {out_path}（{frame.width}x{frame.height}, "
+                    f"scope={frame.scope}, {size_bytes / 1024:.1f} KB）。"
+                ),
+                data={
+                    "path": str(out_path),
+                    "width": frame.width,
+                    "height": frame.height,
+                    "scope": frame.scope,
+                    "window_title": frame.window_title,
+                    "size_bytes": size_bytes,
+                },
+                observation=frame,
+                deliverables=[str(out_path)],
             )
 
         return ToolExecResult(ok=False, summary=f"未知设备工具：{name}")

@@ -210,6 +210,27 @@ void AppController::setStepMode(const QString& mode) {
     });
 }
 
+void AppController::setPermissionMode(const QString& mode) {
+    QJsonObject params;
+    params.insert(QStringLiteral("permission_mode"), mode);
+    m_ipc.sendCommand(QStringLiteral("set_permission_mode"), params, [this](bool ok, const QJsonValue& data, const QString& err) {
+        if (ok && data.isObject()) {
+            const QString pm = data.toObject().value(QLatin1String("permission_mode")).toString(QStringLiteral("strict"));
+            m_snapshot.agentRuntime.permissionMode = pm;
+            emit snapshotUpdated(m_snapshot);
+            if (pm == QLatin1String("full_access")) {
+                emit statusMessage(QStringLiteral("🔓 已切换为「完全访问」模式（跳过全部审批，物理真人键鼠接管锁仍生效）"));
+            } else if (pm == QLatin1String("auto_approve")) {
+                emit statusMessage(QStringLiteral("⚡ 已切换为「智能免批」模式（仅保留合规硬停 + 高危 Shell 审批）"));
+            } else {
+                emit statusMessage(QStringLiteral("🛡️ 已切换为「严格护栏」模式"));
+            }
+        } else {
+            emit statusMessage(QStringLiteral("切换访问权限失败：%1").arg(err));
+        }
+    });
+}
+
 void AppController::controlAgent(const QString& action) {
     QJsonObject params;
     params.insert(QStringLiteral("action"), action);

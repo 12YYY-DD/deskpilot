@@ -78,6 +78,7 @@ private:
     QFrame* m_agentRunPanel = nullptr;
     QLabel* m_lblAgentStatePill = nullptr;
     QLabel* m_lblAgentProgress = nullptr;
+    QComboBox* m_cmbPermMode = nullptr;
     QPushButton* m_btnModeAuto = nullptr;
     QPushButton* m_btnModeStep = nullptr;
     QPlainTextEdit* m_txtAgentThought = nullptr;

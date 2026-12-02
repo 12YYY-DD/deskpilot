@@ -42,7 +42,7 @@ from deskpilot.config import (
     update_default_agent,
 )
 from deskpilot.core_bridge import CaptureResult, TakeoverState, UIASnapshot, UIElement, WindowEntry
-from deskpilot.devices.app_catalog import AppCatalog
+from deskpilot.devices.app_catalog import AppCatalog, AppEntry
 from deskpilot.devices.base import ObservationFrame, compute_frame_mad, norm_to_pixel
 from deskpilot.devices.windows_desktop import WindowsDesktopDriver
 from deskpilot.gateway_feishu import FeishuGateway
@@ -186,7 +186,7 @@ async def test_gate1_device_driver_and_coordinates() -> None:
     sched = DesktopSeatScheduler(core)  # type: ignore[arg-type]
     driver = WindowsDesktopDriver(core, sched, settle_delay_s=0.0, ps_runner_fn=lambda cmd, t: (0, f"ran:{cmd}", ""))  # type: ignore[arg-type]
 
-    assert len(driver.tool_schemas()) == 11
+    assert len(driver.tool_schemas()) == 12
     obs_res = await driver.execute_tool("observe_screen", {"scope": "window", "target_hint": "DemoApp"})
     assert obs_res.ok and obs_res.observation is not None and obs_res.observation.hwnd == 77
     assert ("focus", 77) in ops
@@ -217,7 +217,21 @@ async def test_gate1_device_driver_and_coordinates() -> None:
         p2 = await driver.execute_tool("read_text_file", {"path": str(sample_p), "offset": 3000, "max_chars": 3000})
         assert p2.ok and p2.data["returned_chars"] == 9 and p2.data["eof"] is True and "EXTRA_END" in p2.summary
 
-    print("[Gate 1] DeviceDriver 0..1000 mapping, effect_mad, read_text_file pagination & 11 atomic tools -> PASS")
+        # Verify MSIX / Store UWP AppCatalog discovery (e.g. Notion -> shell:AppsFolder\...)
+        cat = AppCatalog(
+            start_apps_fn=lambda: [
+                AppEntry(name="Notion", target=r"shell:AppsFolder\NotionLabs.Notion_abc123!App", source="uwp_msix")
+            ]
+        )
+        msix_hit = cat.resolve("Notion")
+        assert msix_hit is not None and msix_hit.source == "uwp_msix" and msix_hit.target.startswith("shell:AppsFolder\\")
+
+        # Verify save_screenshot writes real PNG file with full dimensions
+        shot_png = Path(td) / "sub" / "full_shot.png"
+        ss_res = await driver.execute_tool("save_screenshot", {"path": str(shot_png), "scope": "full"})
+        assert ss_res.ok and shot_png.is_file() and shot_png.stat().st_size > 100 and str(shot_png) in ss_res.deliverables
+
+    print("[Gate 1] DeviceDriver 0..1000 mapping, effect_mad, read_text_file, MSIX, save_screenshot & 12 atomic tools -> PASS")
 
 
 # =============================================================================
@@ -312,7 +326,43 @@ async def test_gate2_guardrail_middleware() -> None:
     await t3
     assert not v_wx_enter.allowed and v_wx_enter.status == "cancelled", f"WeChat Enter MUST require RED_LIGHT approval, got {v_wx_enter}"
 
-    print("[Gate 2] GuardrailMiddleware: 0_click_handoff=PASS, passwordless_allow=PASS, surface_enter(notepad=green,wechat=red)=PASS -> PASS")
+    # 2f. Strict mode hotkey fix: Notion window (even with "发布" text in sidebar) Escape / Ctrl+A -> GREEN_LIGHT!
+    #     While WeChat Alt+S MUST remain RED_LIGHT!
+    obs_notion = ObservationFrame(
+        jpg, 1280, 800, 0, 0, "window", 14, "项目笔记 - Notion",
+        [UIElement(1, "Text", "发布到网页", "", (1100, 20, 1200, 45))],
+    )
+    v_esc = await mw.check_before_tool("r1", 7, "keyboard_hotkey", {"keys": ["escape"]}, obs_notion, owner_id="ou_v2")
+    assert v_esc.allowed and v_esc.status == "green_light", f"Notion Escape MUST be green_light, got {v_esc}"
+    v_ctrla = await mw.check_before_tool("r1", 8, "keyboard_hotkey", {"keys": ["ctrl", "a"]}, obs_notion, owner_id="ou_v2")
+    assert v_ctrla.allowed and v_ctrla.status == "green_light", f"Notion Ctrl+A MUST be green_light, got {v_ctrla}"
+
+    async def _reject_wx_alts() -> None:
+        for _ in range(50):
+            if gw.pending_approval_count > 0:
+                gw.resolve_approval_local("v2-r1-s9", "cancel")
+                return
+            await asyncio.sleep(0.02)
+
+    t4 = asyncio.create_task(_reject_wx_alts())
+    v_wx_alts = await mw.check_before_tool("r1", 9, "keyboard_hotkey", {"keys": ["alt", "s"]}, obs_send, owner_id="ou_v2")
+    await t4
+    assert not v_wx_alts.allowed and v_wx_alts.status == "cancelled", f"WeChat Alt+S MUST remain RED_LIGHT, got {v_wx_alts}"
+
+    # 2g. `full_access` mode bypasses RED_LIGHT & heuristic handoff, BUT physical `is_human_takeover()` STILL halts!
+    mw_full = GuardrailMiddleware(_GuardCore(), gw, approval_timeout_s=5.0, permission_mode="full_access")  # type: ignore[arg-type]
+    v_full_pwd = await mw_full.check_before_tool("r2", 1, "mouse_click", {"x": 500, "y": 500, "target_desc": "发送"}, obs_pwd, owner_id="ou_v2")
+    assert v_full_pwd.allowed and v_full_pwd.status == "full_access_bypass"
+
+    class _TakeoverCore(_GuardCore):
+        def is_human_takeover(self) -> TakeoverState:
+            return TakeoverState(True, "mouse_click", 120.0, 1)
+
+    mw_full_tk = GuardrailMiddleware(_TakeoverCore(), None, permission_mode="full_access")  # type: ignore[arg-type]
+    v_full_tk = await mw_full_tk.check_before_tool("r2", 2, "mouse_click", {"x": 500, "y": 500}, obs_notion, owner_id="ou_v2")
+    assert not v_full_tk.allowed and v_full_tk.status == "takeover_paused", f"Physical takeover MUST still pause in full_access, got {v_full_tk}"
+
+    print("[Gate 2] GuardrailMiddleware: 0_click_handoff+hotkey_fix+3tier_permission(full_access_takeover_lock)=PASS -> PASS")
 
 
 # =============================================================================
@@ -675,12 +725,23 @@ async def test_gate4_golden_base_protections() -> None:
                 _, r_ctrl = await _recv_resp(ws, "2")
                 assert r_ctrl["ok"] and "state" in r_ctrl["data"]
 
+                await ws.send(json.dumps({"type": "cmd", "id": "2b", "method": "set_permission_mode", "params": {"permission_mode": "full_access"}}))
+                _, r_perm = await _recv_resp(ws, "2b")
+                assert r_perm["ok"] and r_perm["data"]["permission_mode"] == "full_access"
+                assert tomllib.loads(cfg_file.read_text(encoding="utf-8"))["agent"]["permission_mode"] == "full_access"
+
                 await ws.send(json.dumps({"type": "cmd", "id": "3", "method": "get_snapshot", "params": {}}))
                 raw, resp = await _recv_resp(ws, "3")
                 assert resp["ok"] and "sk-secret-abc" not in raw
                 assert resp["data"]["agent_runtime"]["step_mode"] == "step"
+                assert resp["data"]["agent_runtime"]["permission_mode"] == "full_access"
             snap_disk = (logs_dir / "ui_state_snapshot.json").read_text(encoding="utf-8")
             assert "sk-secret-abc" not in snap_disk and '"agent_runtime"' in snap_disk
+
+            # Verify 0-token Chinese shortcut switches permission_mode cleanly
+            app._config_path = cfg_file
+            res_sc = await app.submit_local_command("严格护栏", mirror_to_feishu=False)
+            assert res_sc == ["permission_strict"] and app.middleware.permission_mode == "strict"
         finally:
             await ipc.stop()
 

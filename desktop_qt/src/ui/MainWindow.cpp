@@ -16,6 +16,7 @@
 #include <QMouseEvent>
 #include <QPalette>
 #include <QProcess>
+#include <QSignalBlocker>
 #include <QSplitter>
 #include <QStyle>
 #include <QStyleFactory>
@@ -272,9 +273,24 @@ void MainWindow::buildUi() {
         m_controller->setStepMode(QStringLiteral("step"));
     });
 
+    m_cmbPermMode = new QComboBox(m_agentRunPanel);
+    m_cmbPermMode->setObjectName(QStringLiteral("PermModeCombo"));
+    m_cmbPermMode->addItem(QStringLiteral("🛡️ 严格护栏"), QStringLiteral("strict"));
+    m_cmbPermMode->addItem(QStringLiteral("⚡ 智能免批"), QStringLiteral("auto_approve"));
+    m_cmbPermMode->addItem(QStringLiteral("🔓 完全访问"), QStringLiteral("full_access"));
+    m_cmbPermMode->setToolTip(QStringLiteral("三档访问权限：严格护栏 / 智能免批 / 完全访问（物理真人接管锁始终生效）"));
+    connect(m_cmbPermMode, &QComboBox::currentIndexChanged, this, [this](int idx) {
+        if (idx < 0) return;
+        const QString mode = m_cmbPermMode->itemData(idx).toString();
+        if (!mode.isEmpty()) {
+            m_controller->setPermissionMode(mode);
+        }
+    });
+
     runTop->addWidget(m_lblAgentStatePill);
     runTop->addWidget(m_lblAgentProgress);
     runTop->addStretch(1);
+    runTop->addWidget(m_cmbPermMode);
     runTop->addWidget(m_btnModeAuto);
     runTop->addWidget(m_btnModeStep);
     runLay->addLayout(runTop);
@@ -731,6 +747,21 @@ void MainWindow::updateAgentRunPanel(const AgentRuntimeState& rt) {
     const bool isStepMode = (rt.stepMode == QLatin1String("step"));
     m_btnModeStep->setChecked(isStepMode);
     m_btnModeAuto->setChecked(!isStepMode);
+
+    if (m_cmbPermMode) {
+        const QString pm = rt.permissionMode.isEmpty() ? QStringLiteral("strict") : rt.permissionMode;
+        const int targetIdx = m_cmbPermMode->findData(pm);
+        if (targetIdx >= 0 && m_cmbPermMode->currentIndex() != targetIdx) {
+            QSignalBlocker blocker(m_cmbPermMode);
+            m_cmbPermMode->setCurrentIndex(targetIdx);
+        }
+        const bool isFull = (pm == QLatin1String("full_access"));
+        if (m_cmbPermMode->property("dangerMode").toBool() != isFull) {
+            m_cmbPermMode->setProperty("dangerMode", isFull);
+            m_cmbPermMode->style()->unpolish(m_cmbPermMode);
+            m_cmbPermMode->style()->polish(m_cmbPermMode);
+        }
+    }
 
     QStringList lines;
     lines << QStringLiteral("思考：%1").arg(rt.thought.isEmpty() ? QStringLiteral("等待任务启动…") : rt.thought);

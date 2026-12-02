@@ -232,6 +232,18 @@ QPlainTextEdit#AgentThoughtBox {
     font-size: 12px;
     color: #1E293B;
 }
+QComboBox#PermModeCombo {
+    padding: 3px 8px;
+    font-size: 12px;
+    font-weight: 600;
+    min-width: 112px;
+}
+QComboBox#PermModeCombo[dangerMode="true"] {
+    background-color: rgba(254, 226, 226, 240);
+    border: 1.5px solid #DC2626;
+    color: #B91C1C;
+    font-weight: 700;
+}
 
 QLineEdit, QComboBox {
     background-color: rgba(255, 255, 255, 230);

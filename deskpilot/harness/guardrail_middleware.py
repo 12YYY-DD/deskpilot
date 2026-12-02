@@ -34,7 +34,7 @@ _PHYSICAL_TOOLS: frozenset[str] = frozenset(
     {"mouse_click", "mouse_drag", "mouse_scroll", "keyboard_input", "paste_files", "keyboard_hotkey"}
 )
 
-_MESSAGING_OR_SUBMIT_MARKERS: tuple[str, ...] = (
+_MESSAGING_TITLE_MARKERS: tuple[str, ...] = (
     "微信",
     "wechat",
     "qq",
@@ -43,27 +43,21 @@ _MESSAGING_OR_SUBMIT_MARKERS: tuple[str, ...] = (
     "钉钉",
     "mail",
     "邮件",
+    "outlook",
     "chatgpt",
     "claude",
-    "发送",
-    "提交",
-    "发布",
+    "telegram",
+    "slack",
+    "discord",
 )
 
 
 def _is_messaging_or_submit_surface(obs: ObservationFrame | None) -> bool:
-    """Return True only when the active surface is a messaging, mail, AI-chat, or form-submit window."""
+    """Return True only when the window title identifies a messaging, mail, or AI-chat surface."""
     if obs is None:
         return False
-    texts = [obs.window_title or ""]
-    for el in obs.uia_elements:
-        if el.name:
-            texts.append(el.name)
-    for raw in texts:
-        low = raw.lower()
-        if any(m in low for m in _MESSAGING_OR_SUBMIT_MARKERS):
-            return True
-    return False
+    title_low = (obs.window_title or "").lower()
+    return any(m in title_low for m in _MESSAGING_TITLE_MARKERS)
 
 
 @dataclass(slots=True)
@@ -107,10 +101,12 @@ class GuardrailMiddleware:
         gateway: FeishuGateway | None = None,
         *,
         approval_timeout_s: float = 300.0,
+        permission_mode: str = "strict",
     ) -> None:
         self.core = core
         self.gateway = gateway
         self.approval_timeout_s = float(approval_timeout_s)
+        self.permission_mode = str(permission_mode or "strict").strip().lower()
 
     async def check_before_tool(
         self,
@@ -122,7 +118,7 @@ class GuardrailMiddleware:
         *,
         owner_id: str = "",
     ) -> MiddlewareVerdict:
-        # 1. Human physical takeover interlock (before any physical tool)
+        # 1. Human physical takeover interlock (ALWAYS active across ALL 3 permission modes!)
         if tool_name in _PHYSICAL_TOOLS:
             try:
                 tk = await asyncio.to_thread(self.core.is_human_takeover)
@@ -130,6 +126,15 @@ class GuardrailMiddleware:
                 tk = None
             if tk is not None and tk.takeover:
                 return await self._handle_takeover_pause(run_id, step_idx, tk.reason, owner_id)
+
+        mode = str(self.permission_mode or "strict").strip().lower()
+        if mode == "full_access":
+            logger.info("[GuardrailMiddleware] full_access bypass: tool=%s step=%d", tool_name, step_idx)
+            return MiddlewareVerdict(
+                allowed=True,
+                status="full_access_bypass",
+                reason="完全访问模式已直接放行（物理真人接管锁仍保持生效）。",
+            )
 
         # 2. Compliance hard-stop check on current observation (0 clicks!)
         if tool_name in _PHYSICAL_TOOLS and obs is not None:
@@ -173,7 +178,7 @@ class GuardrailMiddleware:
             keys = [str(k).strip().lower() for k in (args.get("keys") or []) if str(k).strip()]
             action_dict = {"type": "hotkey", "keys": keys}
             in_chat_or_form = _is_messaging_or_submit_surface(obs)
-            action_intent = f"发送快捷键 {'+'.join(keys)}"
+            action_intent = f"触发快捷键 {'+'.join(keys)}"
 
         elif tool_name == "run_shell":
             cmd = str(args.get("command") or "")
@@ -203,6 +208,16 @@ class GuardrailMiddleware:
 
         if verdict.level != RiskLevel.RED_LIGHT:
             return MiddlewareVerdict(allowed=True, status="green_light")
+
+        # `auto_approve` bypasses regular UI RED_LIGHT prompts while keeping destructive `run_shell` approval!
+        if mode == "auto_approve" and tool_name != "run_shell":
+            logger.info("[GuardrailMiddleware] auto_approve UI RED_LIGHT: tool=%s rule=%s", tool_name, verdict.matched_rule)
+            return MiddlewareVerdict(
+                allowed=True,
+                status="auto_approved",
+                reason=verdict.reason,
+                matched_rule=verdict.matched_rule,
+            )
 
         # 4. RED_LIGHT -> draw red box, push approval card (ZERO DesktopSeatLock held), wait for owner!
         red_box_jpeg = b""

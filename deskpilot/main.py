@@ -27,10 +27,13 @@ import psutil
 
 from deskpilot.config import (
     ConfigLoadError,
+    DEFAULT_CONFIG_PATH,
     DeskPilotConfig,
     PathsConfig,
     load_config,
     normalize_agent_name,
+    normalize_permission_mode,
+    update_permission_mode,
 )
 from deskpilot.core_bridge import DeskCore, default_dll_path
 from deskpilot.devices.windows_desktop import WindowsDesktopDriver
@@ -47,6 +50,21 @@ logger = logging.getLogger("deskpilot")
 
 _STATUS_EXACT: frozenset[str] = frozenset({"任务状态", "状态", "当前状态", "status", "查看状态"})
 _RESET_TAKEOVER_EXACT: frozenset[str] = frozenset({"复位接管", "重置接管", "恢复自动", "解除接管", "reset"})
+_PERMISSION_SHORTCUTS: dict[str, str] = {
+    "完全访问": "full_access",
+    "开启完全访问": "full_access",
+    "自由模式": "full_access",
+    "智能免批": "auto_approve",
+    "开启智能免批": "auto_approve",
+    "严格护栏": "strict",
+    "开启严格护栏": "strict",
+    "恢复护栏": "strict",
+}
+_PERMISSION_LABELS: dict[str, str] = {
+    "strict": "🛡️ 严格护栏（全部合规硬停 + 红灯审批）",
+    "auto_approve": "⚡ 智能免批（常规 UI 免批，保留合规硬停 + 高危 Shell 审批）",
+    "full_access": "🔓 完全访问（跳过全部审批与启发式拦截，仅保留物理真人键鼠接管锁）",
+}
 _FULLSCREEN_SHOT_HINTS: frozenset[str] = frozenset(
     {"", "桌面", "全屏", "屏幕", "当前画面", "当前屏幕", "system", "desktop", "screen", "fullscreen"}
 )
@@ -223,11 +241,31 @@ class DeskPilotApp:
         self.history = ConversationMemory(max_turns=8)
         self.llm = HarnessLLMClient(self.config.deepseek, event_bus=self.event_bus)
         self.driver = WindowsDesktopDriver(self.core, self.scheduler)
-        self.middleware = GuardrailMiddleware(self.core, self.gateway)
+        self.middleware = GuardrailMiddleware(
+            self.core,
+            self.gateway,
+            permission_mode=self.config.agent.permission_mode,
+        )
 
         self._active_agent: ComputerUseAgent | None = None
         self._active_task: asyncio.Task[AgentRunResult] | None = None
+        self._config_path: Path | None = None
         self.step_mode: str = "auto"
+
+    def set_permission_mode(self, mode: str, *, persist: bool = True) -> str:
+        canonical = normalize_permission_mode(mode)
+        self.config.agent.permission_mode = canonical
+        self.middleware.permission_mode = canonical
+        if persist:
+            cfg_p = self._config_path or Path(os.environ.get("DESKPILOT_CONFIG", DEFAULT_CONFIG_PATH))
+            if cfg_p.is_file():
+                try:
+                    update_permission_mode(canonical, cfg_p)
+                except Exception as exc:
+                    logger.warning("[DeskPilotApp] Failed persisting permission_mode: %s", exc)
+        if self.event_bus is not None:
+            self.event_bus.emit("agent_step", **self.get_agent_runtime_state())
+        return canonical
 
     def set_step_mode(self, mode: str) -> str:
         norm = "step" if str(mode).strip().lower() == "step" else "auto"
@@ -272,6 +310,7 @@ class DeskPilotApp:
             "last_result_brief": "",
             "effect_mad": None,
             "step_mode": self.step_mode,
+            "permission_mode": self.config.agent.permission_mode,
         }
 
     def set_default_agent(self, default_agent: str) -> str:
@@ -457,6 +496,13 @@ class DeskPilotApp:
             await self._reply(owner_id, rst_txt, can_send_feishu=can_send_feishu, source=source)
             return ["takeover_reset"]
 
+        if clean in _PERMISSION_SHORTCUTS:
+            canonical_perm = self.set_permission_mode(_PERMISSION_SHORTCUTS[clean])
+            perm_txt = f"🔐 访问权限模式已切换为：{_PERMISSION_LABELS[canonical_perm]}"
+            self.history.add_turn(command_text, perm_txt)
+            await self._reply(owner_id, perm_txt, can_send_feishu=can_send_feishu, source=source)
+            return [f"permission_{canonical_perm}"]
+
         shot_hint = _parse_fast_screenshot_target(command_text)
         if shot_hint is not None and image_bytes is None:
             saved = await self._run_fast_screenshot(shot_hint, owner_id, can_send_feishu=can_send_feishu)
@@ -586,6 +632,8 @@ class DeskPilotApp:
         config_path: str | Path | None = None,
         parent_pid: int = 0,
     ) -> None:
+        if config_path:
+            self._config_path = Path(config_path)
         eb = self.event_bus
         if eb is not None:
             eb.emit("service_state", component="daemon", state="starting", detail="正在初始化 DeskPilot v2.0…")

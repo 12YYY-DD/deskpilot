@@ -27,8 +27,10 @@ from websockets.asyncio.server import Server, ServerConnection, serve
 from deskpilot.config import (
     DEFAULT_CONFIG_PATH,
     normalize_agent_name,
+    normalize_permission_mode,
     update_deepseek_models,
     update_default_agent,
+    update_permission_mode,
 )
 from deskpilot.telemetry import RuntimeEvent, RuntimeEventBus, sanitize_payload
 from deskpilot.ui.balance import fetch_deepseek_balance
@@ -155,6 +157,7 @@ class LocalIpcServer:
                 "last_result_brief": "",
                 "effect_mad": None,
                 "step_mode": "auto",
+                "permission_mode": getattr(getattr(app.config, "agent", None), "permission_mode", "strict"),
             }
         )
 
@@ -171,6 +174,7 @@ class LocalIpcServer:
             "screenshot": self._cmd_screenshot,
             "agent_control": self._cmd_agent_control,
             "set_step_mode": self._cmd_set_step_mode,
+            "set_permission_mode": self._cmd_set_permission_mode,
             "service_restart": self._cmd_service_restart,
             "service_stop": self._cmd_service_stop,
         }
@@ -626,6 +630,16 @@ class LocalIpcServer:
         self._agent_runtime["step_mode"] = canonical
         self.mirror.write_snapshot(self.build_snapshot())
         return {"step_mode": canonical}
+
+    async def _cmd_set_permission_mode(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw = str(params.get("permission_mode") or params.get("mode") or "strict").strip()
+        canonical = normalize_permission_mode(raw)
+        if self.config_path.is_file():
+            update_permission_mode(canonical, self.config_path)
+        self.app.set_permission_mode(canonical, persist=False)
+        self._agent_runtime["permission_mode"] = canonical
+        self.mirror.write_snapshot(self.build_snapshot())
+        return {"permission_mode": canonical}
 
     async def _cmd_service_restart(self, _params: dict[str, Any]) -> dict[str, Any]:
         if self._on_restart is not None:

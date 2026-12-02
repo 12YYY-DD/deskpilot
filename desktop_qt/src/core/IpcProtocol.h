@@ -209,7 +209,8 @@ struct AgentRuntimeState {
     QString lastResultBrief;
     bool hasEffectMad = false;
     double effectMad = 0.0;
-    QString stepMode = QStringLiteral("auto");  // "auto" | "step"
+    QString stepMode = QStringLiteral("auto");         // "auto" | "step"
+    QString permissionMode = QStringLiteral("strict"); // "strict" | "auto_approve" | "full_access"
 
     static AgentRuntimeState fromJson(const QJsonObject& obj) {
         AgentRuntimeState st;
@@ -231,6 +232,7 @@ struct AgentRuntimeState {
             st.effectMad = madVal.toDouble();
         }
         st.stepMode = obj.value(QLatin1String("step_mode")).toString(QStringLiteral("auto"));
+        st.permissionMode = obj.value(QLatin1String("permission_mode")).toString(QStringLiteral("strict"));
         return st;
     }
 };

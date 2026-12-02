@@ -203,6 +203,7 @@ class ComputerUseAgent:
             "last_result_brief": "",
             "effect_mad": None,
             "step_mode": self._step_mode,
+            "permission_mode": str(getattr(self.middleware, "permission_mode", "strict")),
         }
 
     @property
@@ -267,6 +268,7 @@ class ComputerUseAgent:
     def _emit_agent_step(self, **updates: Any) -> None:
         self._runtime_state.update(updates)
         self._runtime_state["step_mode"] = self._step_mode
+        self._runtime_state["permission_mode"] = str(getattr(self.middleware, "permission_mode", "strict"))
         if self.event_bus is not None:
             self.event_bus.emit("agent_step", **self._runtime_state)
 

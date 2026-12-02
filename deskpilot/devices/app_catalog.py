@@ -5,13 +5,14 @@ Zero login/splash/dialog state machines: resolves a user app query into a local 
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 import psutil
 
@@ -183,8 +184,57 @@ def _scan_windows_shortcuts(extra_dirs: Sequence[Path] = ()) -> list[AppEntry]:
     return entries
 
 
+def _scan_start_apps() -> list[AppEntry]:
+    """Discover Windows Store / MSIX / Start-Menu apps once via silent PowerShell `Get-StartApps`."""
+    entries: list[AppEntry] = []
+    if os.name != "nt":
+        return entries
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    cmd = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-StartApps | ConvertTo-Json -Compress"
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmd],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+            creationflags=flags,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return entries
+        parsed = json.loads(proc.stdout.strip())
+    except Exception:
+        return entries
+
+    items = [parsed] if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+    seen: set[str] = set()
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        name = str(it.get("Name") or "").strip()
+        app_id = str(it.get("AppID") or "").strip()
+        if not name or not app_id:
+            continue
+        key = app_id.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        entries.append(AppEntry(name=name, target=f"shell:AppsFolder\\{app_id}", source="uwp_msix"))
+    return entries
+
+
 def launch_target_nonblocking(target: str) -> None:
-    p = Path(target)
+    raw = (target or "").strip()
+    if raw.lower().startswith("shell:appsfolder\\"):
+        subprocess.Popen(
+            ["explorer.exe", raw],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return
+    p = Path(raw)
     if p.suffix.lower() == ".exe" and p.is_file():
         subprocess.Popen(
             [str(p)],
@@ -194,13 +244,13 @@ def launch_target_nonblocking(target: str) -> None:
             | getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     elif hasattr(os, "startfile"):
-        os.startfile(target)  # type: ignore[attr-defined]
+        os.startfile(raw)  # type: ignore[attr-defined]
     else:
-        subprocess.Popen([target])
+        subprocess.Popen([raw])
 
 
 class AppCatalog:
-    """Discovers locally installed shortcuts, Steam games, builtins, and custom aliases."""
+    """Discovers locally installed shortcuts, Steam games, MSIX/Store apps, builtins, and custom aliases."""
 
     def __init__(
         self,
@@ -208,15 +258,19 @@ class AppCatalog:
         *,
         extra_shortcut_dirs: Sequence[Path] = (),
         extra_steamapps_dirs: Sequence[Path] = (),
+        start_apps_fn: Callable[[], list[AppEntry]] | None = None,
     ) -> None:
         self._custom_aliases = {k.strip().lower(): v.strip() for k, v in (custom_aliases or {}).items()}
         self._extra_shortcut_dirs = list(extra_shortcut_dirs)
         self._extra_steamapps_dirs = list(extra_steamapps_dirs)
+        self._start_apps_fn = start_apps_fn or _scan_start_apps
         self._entries: list[AppEntry] | None = None
 
     def refresh(self) -> list[AppEntry]:
-        self._entries = _scan_windows_shortcuts(self._extra_shortcut_dirs) + _scan_steam_manifests(
-            self._extra_steamapps_dirs
+        self._entries = (
+            _scan_windows_shortcuts(self._extra_shortcut_dirs)
+            + _scan_steam_manifests(self._extra_steamapps_dirs)
+            + self._start_apps_fn()
         )
         return self._entries
 

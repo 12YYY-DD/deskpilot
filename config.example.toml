@@ -42,6 +42,11 @@ timeout_seconds = 60.0
 [agent]
 # 默认委派智能体：antigravity（Antigravity 本地桌面端）或 chatgpt_desktop（ChatGPT Windows 桌面端）
 default_agent = "antigravity"
+# 三档访问权限模式：
+#   strict       = 严格护栏（默认：全部合规硬停 + 红灯动作弹窗确认）
+#   auto_approve = 智能免批（常规 UI 免批，仅保留合规硬停 + 高危 Shell 确认）
+#   full_access  = 完全访问（仅保留物理真人键鼠接管锁，跳过全部审批与启发式拦截）
+permission_mode = "strict"
 
 [apps]
 # 可选：自定义口语别名 -> 启动器/快捷方式关键词或可执行路径
