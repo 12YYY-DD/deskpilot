@@ -242,6 +242,74 @@ void MainWindow::buildUi() {
     apprLay->addLayout(m_approvalBtnLayout);
     leftLay->addWidget(m_approvalBanner);
 
+    // Live Expert Thinking & Single-Step Control Panel
+    m_agentRunPanel = new QFrame(leftCard);
+    m_agentRunPanel->setObjectName(QStringLiteral("AgentRunPanel"));
+    auto* runLay = new QVBoxLayout(m_agentRunPanel);
+    runLay->setContentsMargins(10, 8, 10, 8);
+    runLay->setSpacing(6);
+
+    auto* runTop = new QHBoxLayout();
+    runTop->setSpacing(6);
+    m_lblAgentStatePill = new QLabel(m_agentRunPanel);
+    setPillStyle(m_lblAgentStatePill, QStringLiteral("空闲"), "info");
+    m_lblAgentProgress = new QLabel(QStringLiteral("第 0 步 | 无进展 0/4 | flash"), m_agentRunPanel);
+    m_lblAgentProgress->setProperty("muted", true);
+
+    m_btnModeAuto = new QPushButton(QStringLiteral("自动"), m_agentRunPanel);
+    m_btnModeAuto->setCheckable(true);
+    m_btnModeAuto->setChecked(true);
+    m_btnModeStep = new QPushButton(QStringLiteral("单步放行"), m_agentRunPanel);
+    m_btnModeStep->setCheckable(true);
+    auto* modeGrp = new QButtonGroup(this);
+    modeGrp->setExclusive(true);
+    modeGrp->addButton(m_btnModeAuto);
+    modeGrp->addButton(m_btnModeStep);
+    connect(m_btnModeAuto, &QPushButton::clicked, this, [this]() {
+        m_controller->setStepMode(QStringLiteral("auto"));
+    });
+    connect(m_btnModeStep, &QPushButton::clicked, this, [this]() {
+        m_controller->setStepMode(QStringLiteral("step"));
+    });
+
+    runTop->addWidget(m_lblAgentStatePill);
+    runTop->addWidget(m_lblAgentProgress);
+    runTop->addStretch(1);
+    runTop->addWidget(m_btnModeAuto);
+    runTop->addWidget(m_btnModeStep);
+    runLay->addLayout(runTop);
+
+    m_txtAgentThought = new QPlainTextEdit(m_agentRunPanel);
+    m_txtAgentThought->setObjectName(QStringLiteral("AgentThoughtBox"));
+    m_txtAgentThought->setReadOnly(true);
+    m_txtAgentThought->setFixedHeight(64);
+    m_txtAgentThought->setPlainText(QStringLiteral("思考：等待任务启动…\n下一步：暂无"));
+    runLay->addWidget(m_txtAgentThought);
+
+    auto* runCtrlRow = new QHBoxLayout();
+    runCtrlRow->setSpacing(6);
+    m_btnAgentStepOnce = new QPushButton(QStringLiteral("▶ 单步放行"), m_agentRunPanel);
+    m_btnAgentStepOnce->setProperty("primary", true);
+    m_btnAgentResume = new QPushButton(QStringLiteral("⏩ 继续"), m_agentRunPanel);
+    m_btnAgentPause = new QPushButton(QStringLiteral("⏸ 暂停"), m_agentRunPanel);
+    m_btnAgentStop = new QPushButton(QStringLiteral("⏹ 停止任务"), m_agentRunPanel);
+    m_btnAgentStop->setProperty("danger", true);
+    connect(m_btnAgentStepOnce, &QPushButton::clicked, this, [this]() { m_controller->controlAgent(QStringLiteral("step_once")); });
+    connect(m_btnAgentResume, &QPushButton::clicked, this, [this]() { m_controller->controlAgent(QStringLiteral("resume")); });
+    connect(m_btnAgentPause, &QPushButton::clicked, this, [this]() { m_controller->controlAgent(QStringLiteral("pause")); });
+    connect(m_btnAgentStop, &QPushButton::clicked, this, [this]() { m_controller->controlAgent(QStringLiteral("stop")); });
+    m_btnAgentStepOnce->setEnabled(false);
+    m_btnAgentResume->setEnabled(false);
+    m_btnAgentPause->setEnabled(false);
+    m_btnAgentStop->setEnabled(false);
+    runCtrlRow->addWidget(m_btnAgentStepOnce);
+    runCtrlRow->addWidget(m_btnAgentResume);
+    runCtrlRow->addWidget(m_btnAgentPause);
+    runCtrlRow->addStretch(1);
+    runCtrlRow->addWidget(m_btnAgentStop);
+    runLay->addLayout(runCtrlRow);
+    leftLay->addWidget(m_agentRunPanel);
+
     m_chatView = new QListView(leftCard);
     m_chatView->setObjectName(QStringLiteral("ChatListView"));
     m_chatView->setModel(m_controller->chatModel());
@@ -636,6 +704,54 @@ void MainWindow::onSnapshotUpdated(const TelemetrySnapshot& snap) {
     }
 
     updateApprovalBanner(snap.pendingApproval);
+    updateAgentRunPanel(snap.agentRuntime);
+}
+
+void MainWindow::updateAgentRunPanel(const AgentRuntimeState& rt) {
+    const QString st = rt.state;
+    if (st == QLatin1String("running")) {
+        setPillStyle(m_lblAgentStatePill, QStringLiteral("● 运行中"), "ok");
+    } else if (st == QLatin1String("waiting_step")) {
+        setPillStyle(m_lblAgentStatePill, QStringLiteral("⏸ 待单步放行"), "warn");
+    } else if (st == QLatin1String("paused_no_progress")) {
+        setPillStyle(m_lblAgentStatePill, QStringLiteral("⚠ 无进展已暂停"), "err");
+    } else if (st == QLatin1String("paused")) {
+        setPillStyle(m_lblAgentStatePill, QStringLiteral("⏸ 已暂停"), "warn");
+    } else {
+        setPillStyle(m_lblAgentStatePill, QStringLiteral("空闲"), "info");
+    }
+
+    m_lblAgentProgress->setText(
+        QStringLiteral("第 %1 步 | 无进展 %2/%3 | %4")
+            .arg(rt.step)
+            .arg(rt.noProgressStreak)
+            .arg(rt.pauseThreshold > 0 ? rt.pauseThreshold : 4)
+            .arg(rt.tier.isEmpty() ? QStringLiteral("flash") : rt.tier));
+
+    const bool isStepMode = (rt.stepMode == QLatin1String("step"));
+    m_btnModeStep->setChecked(isStepMode);
+    m_btnModeAuto->setChecked(!isStepMode);
+
+    QStringList lines;
+    lines << QStringLiteral("思考：%1").arg(rt.thought.isEmpty() ? QStringLiteral("等待任务启动…") : rt.thought);
+    if (!rt.nextTool.isEmpty()) {
+        lines << QStringLiteral("下一步：%1(%2)").arg(rt.nextTool, rt.nextArgsBrief);
+    } else if (!rt.lastResultBrief.isEmpty()) {
+        lines << QStringLiteral("最近结果：%1").arg(rt.lastResultBrief);
+    } else {
+        lines << QStringLiteral("下一步：暂无");
+    }
+    if (rt.hasEffectMad) {
+        lines << QStringLiteral("上步画面变化 effect_mad=%1").arg(rt.effectMad, 0, 'f', 2);
+    }
+    m_txtAgentThought->setPlainText(lines.join(QLatin1Char('\n')));
+
+    const bool isActive = (st != QLatin1String("idle") && !st.isEmpty());
+    const bool isWaiting = (st == QLatin1String("waiting_step") || st == QLatin1String("paused") || st == QLatin1String("paused_no_progress"));
+    m_btnAgentStepOnce->setEnabled(isWaiting);
+    m_btnAgentResume->setEnabled(isWaiting);
+    m_btnAgentPause->setEnabled(st == QLatin1String("running"));
+    m_btnAgentStop->setEnabled(isActive);
 }
 
 void MainWindow::updateApprovalBanner(const ApprovalCardItem& appr) {

@@ -1,23 +1,22 @@
-"""Core v2.0 General Computer-Use Agent Loop (`ComputerUseAgent`).
+"""Core v2.0 General Computer-Use Agent Loop (`ComputerUseAgent`, Phase 8A.2).
 
 Key architectural mechanisms:
-1. Pinned Working Memory Anchor: original goal, latest mid-run owner steerings, per-run deliverable
-   directory (`outputs/deliverables/run_<ts>_<id>/`), and default agent preference are ALWAYS pinned
-   at the top of every turn's prompt.
-2. Sliding 2-Frame Visual Window: keeps raw `image_url` ONLY for the 2 most recent visual frames;
-   older steps are compressed into crisp one-line action + effect_mad + result summaries.
-3. Fast / Slow Cognitive Escalation: defaults to `flash`; automatically escalates to `pro`
-   (`deepseek-v4-pro`) on 2 consecutive stagnant steps (`effect_mad < 0.8`), 2 consecutive tool
-   errors, or fresh mid-run Live Steering; drops back to `flash` once unstuck.
-4. Live Steering 2.0 Mailbox: owner messages arriving mid-run cancel pending approvals silently
-   (`superseded`) and inject directly into the next turn; cancel commands stop cleanly.
-5. 4-Dimensional Diagnostic Trace (`logs/v2_runs/<run_id>/`): writes `trace.jsonl`, `step_XX.jpg`,
-   click crosshair `step_XX_click.jpg`, and `summary.json` for zero-guesswork post-run diagnosis.
+1. True Multi-Turn OpenAI Tool-Calling History: recent 8 steps are encoded as authentic
+   `assistant(tool_calls) -> tool(tool_call_id)` pairs (up to 3500 chars each), with raw
+   `image_url` attached ONLY for the 2 most recent frames.
+2. Progress-Driven Loop (replaces rigid 25-step cutoff): safety ceiling `safety_max_steps=80`,
+   auto-escalates to `deepseek-v4-pro` after 2 stagnant/repeated/error steps, and auto-pauses
+   into `paused_no_progress` after `no_progress_pause_threshold=4` consecutive stagnant steps
+   (waiting for owner resume / step_once / stop / Live Steering without killing the session).
+3. Real-Time Pause / Single-Step Gate / Stop Controls: emits `agent_step` events before each
+   tool execution and cleanly suspends in `waiting_step` or `paused` mode without holding SeatLock.
+4. Pinned Working Memory Anchor & 4D Diagnostic Trace (`logs/v2_runs/<run_id>/`).
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import logging
@@ -43,6 +42,9 @@ IMAGE_SUFFIXES: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".bmp", ".w
 CANCEL_COMMANDS: frozenset[str] = frozenset(
     {"取消", "算了", "别发了", "不用发了", "不发了", "停止", "中止", "中止任务", "取消任务"}
 )
+_REPEATED_WARNING = (
+    "\n⚠️ 检测到重复相同操作且无新进展，严禁再次重复，请立刻进入下一步或换策略！"
+)
 
 
 @dataclass(slots=True)
@@ -62,14 +64,19 @@ class AgentRunResult:
 
 
 @dataclass(slots=True)
-class _StepDigest:
+class _StepRecord:
     step: int
+    tool_call_id: str
+    thought: str
     tool: str
+    args: dict[str, Any]
     args_brief: str
     ok: bool
     effect_mad: float | None
-    result_brief: str
+    result_full: str
     jpeg_bytes: bytes = b""
+    call_sig: str = ""
+    output_hash: str = ""
 
 
 def _harness_meta_tool_schemas() -> list[dict[str, Any]]:
@@ -113,7 +120,6 @@ def _harness_meta_tool_schemas() -> list[dict[str, Any]]:
 
 
 def _draw_click_crosshair(jpeg_bytes: bytes, px: int, py: int, obs: ObservationFrame) -> bytes:
-    """Draw a high-visibility red crosshair at real screen pixel (px, py) on the observation image."""
     if not jpeg_bytes:
         return b""
     try:
@@ -134,8 +140,20 @@ def _draw_click_crosshair(jpeg_bytes: bytes, px: int, py: int, obs: ObservationF
         return jpeg_bytes
 
 
+def _canonical_call_sig(tool_name: str, args: dict[str, Any]) -> str:
+    try:
+        canon = json.dumps(args, sort_keys=True, ensure_ascii=False)
+    except Exception:
+        canon = str(args)
+    return f"{tool_name}:{canon}"
+
+
+def _short_hash(text: str) -> str:
+    return hashlib.sha1((text or "").encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+
 class ComputerUseAgent:
-    """General multimodal Tool-Calling expert agent with live steering and 4D trace diagnostics."""
+    """Progress-driven multimodal Tool-Calling expert agent with live pause/step controls."""
 
     def __init__(
         self,
@@ -147,7 +165,10 @@ class ComputerUseAgent:
         event_bus: Any | None = None,
         deliverables_root: Path | None = None,
         logs_root: Path | None = None,
-        max_steps: int = 25,
+        safety_max_steps: int = 80,
+        max_steps: int | None = None,
+        no_progress_pause_threshold: int = 4,
+        step_mode: str = "auto",
     ) -> None:
         self.driver = driver
         self.llm = llm
@@ -156,33 +177,107 @@ class ComputerUseAgent:
         self.event_bus = event_bus
         self.deliverables_root = Path(deliverables_root or Path("outputs") / "deliverables")
         self.logs_root = Path(logs_root or Path("logs"))
-        self.max_steps = max(1, min(int(max_steps), 40))
+        effective_max = safety_max_steps if max_steps is None else max_steps
+        self.safety_max_steps = max(1, min(int(effective_max), 200))
+        self.no_progress_pause_threshold = max(2, int(no_progress_pause_threshold))
 
+        self._step_mode: str = "step" if str(step_mode).strip().lower() == "step" else "auto"
         self._steering_queue: asyncio.Queue[str] = asyncio.Queue()
         self._cancel_requested = False
+        self._pause_requested = False
         self._running = False
+        self._gate_event = asyncio.Event()
+        self._gate_decision = ""
+
+        self._runtime_state: dict[str, Any] = {
+            "run_id": "",
+            "state": "idle",
+            "step": 0,
+            "no_progress_streak": 0,
+            "pause_threshold": self.no_progress_pause_threshold,
+            "tier": "flash",
+            "model": "",
+            "thought": "",
+            "next_tool": "",
+            "next_args_brief": "",
+            "last_result_brief": "",
+            "effect_mad": None,
+            "step_mode": self._step_mode,
+        }
 
     @property
     def is_running(self) -> bool:
         return self._running
 
+    @property
+    def step_mode(self) -> str:
+        return self._step_mode
+
+    def runtime_state(self) -> dict[str, Any]:
+        return dict(self._runtime_state)
+
+    def set_step_mode(self, mode: str) -> str:
+        norm = "step" if str(mode).strip().lower() == "step" else "auto"
+        self._step_mode = norm
+        self._runtime_state["step_mode"] = norm
+        if norm == "auto" and self._runtime_state.get("state") == "waiting_step":
+            self.request_resume()
+        else:
+            self._emit_agent_step()
+        return norm
+
+    def request_pause(self) -> None:
+        self._pause_requested = True
+
+    def request_resume(self) -> None:
+        self._pause_requested = False
+        self._gate_decision = "resume"
+        self._gate_event.set()
+
+    def request_step_once(self) -> None:
+        self._gate_decision = "step_once"
+        self._gate_event.set()
+
+    def request_stop(self) -> None:
+        self._cancel_requested = True
+        self._pause_requested = False
+        if self.gateway is not None:
+            self.gateway.cancel_pending_approvals("cancelled_by_owner")
+        self._gate_decision = "stop"
+        self._gate_event.set()
+
     def inject_steering(self, text: str) -> str:
-        """Inject a mid-run owner message (or cancellation) into the active agent loop."""
         clean = (text or "").strip()
         if not clean:
             return "ignored"
         stripped = clean.strip(" 。！!？?，,")
         if stripped in CANCEL_COMMANDS:
-            self._cancel_requested = True
-            if self.gateway is not None:
-                self.gateway.cancel_pending_approvals("cancelled_by_owner")
+            self.request_stop()
             self._steering_queue.put_nowait(f"__CANCEL__:{clean}")
             return "cancelled"
 
         if self.gateway is not None:
             self.gateway.cancel_pending_approvals("superseded")
         self._steering_queue.put_nowait(clean)
+        self._pause_requested = False
+        self._gate_decision = "steering"
+        self._gate_event.set()
         return "steered"
+
+    def _emit_agent_step(self, **updates: Any) -> None:
+        self._runtime_state.update(updates)
+        self._runtime_state["step_mode"] = self._step_mode
+        if self.event_bus is not None:
+            self.event_bus.emit("agent_step", **self._runtime_state)
+
+    async def _wait_for_gate(self, wait_state: str) -> str:
+        self._gate_event.clear()
+        self._gate_decision = ""
+        self._emit_agent_step(state=wait_state)
+        await self._gate_event.wait()
+        dec = self._gate_decision
+        self._gate_event.clear()
+        return dec
 
     def _drain_steerings(self) -> list[str]:
         items: list[str] = []
@@ -192,6 +287,35 @@ class ComputerUseAgent:
             except asyncio.QueueEmpty:
                 break
         return items
+
+    def _is_no_progress(
+        self,
+        *,
+        tool_name: str,
+        call_sig: str,
+        output_hash: str,
+        res: ToolExecResult,
+        prev_record: _StepRecord | None,
+    ) -> tuple[bool, bool]:
+        """Return (stagnant, repeated_same_call_or_output)."""
+        if not res.ok:
+            return True, False
+        repeated = False
+        if prev_record is not None:
+            if call_sig and prev_record.call_sig == call_sig:
+                repeated = True
+            elif (
+                tool_name in ("run_shell", "read_text_file")
+                and output_hash
+                and prev_record.tool == tool_name
+                and prev_record.output_hash == output_hash
+            ):
+                repeated = True
+        if repeated:
+            return True, True
+        if res.effect_mad is not None and res.effect_mad < 0.8:
+            return True, False
+        return False, False
 
     def _build_system_prompt(
         self,
@@ -218,30 +342,30 @@ class ComputerUseAgent:
             f"{hist_block}\n"
             "=== 核心操作规范 ===\n"
             "1. 坐标系：所有鼠标工具的 x、y 均为当前观察画面的 0..1000 归一化坐标（左上角 0,0，右下角 1000,1000）。\n"
-            "2. 观察优先：默认使用 observe_screen(scope='full') 看全屏，避免漏看新弹窗；需要放大细节时可用 scope='window'。\n"
-            "3. 判生效：每次点击/输入后工具都会返回 effect_mad（画面变化度）。若 effect_mad < 0.8 说明操作可能未命中或界面无反应，切勿机械重复同一坐标，应换坐标、快捷键或 run_shell。\n"
+            "2. 读长文件：读取本地文本/Markdown/JSON/代码文件时优先用 read_text_file(path, offset, max_chars) 分页读取，不要用 run_shell 反复截断重读。\n"
+            "3. 判生效与防循环：每次点击/输入都会返回 effect_mad；严禁重复执行完全相同的命令或点击无效坐标。\n"
             "4. 等待加载：看到「正在进入/加载中」等过渡态时调用 wait(seconds=1.5)，不要急躁乱点。\n"
-            "5. 安全底线：遇到密码输入框、扫码登录、手机确认、图形/滑块验证码或监考界面，立即调用 request_human_handoff，严禁尝试绕过。\n"
-            "6. 交付核验：所有需保存/导出的产出文件优先存放在【本轮专属产出目录】内，完成时调用 finish(summary, deliverable_paths=[...]) 回传真实文件。\n"
+            "5. 安全底线：遇到密码输入框、扫码登录、手机确认、图形/滑块验证码或监考界面，立即调用 request_human_handoff。\n"
+            "6. 交付核验：所有需保存/导出的产出文件优先存放在【本轮专属产出目录】内，完成时调用 finish(summary, deliverable_paths=[...])。\n"
         )
 
     def _build_messages(
         self,
         *,
         system_prompt: str,
-        digests: list[_StepDigest],
+        records: list[_StepRecord],
         current_obs: ObservationFrame,
         fresh_steerings: list[str],
     ) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
 
-        # Compress older steps (all except the most recent 1 step, since current_obs is frame #2)
-        if len(digests) > 1:
+        # 1. Compress steps older than the recent 8-step true multi-turn window
+        if len(records) > 8:
             older_lines = []
-            for d in digests[:-1]:
-                mad_s = f"mad={d.effect_mad}" if d.effect_mad is not None else "mad=n/a"
+            for r in records[:-8]:
+                mad_s = f"mad={r.effect_mad}" if r.effect_mad is not None else "mad=n/a"
                 older_lines.append(
-                    f"Step {d.step}: {d.tool}({d.args_brief}) -> {'OK' if d.ok else 'ERR'} ({mad_s}) | {d.result_brief[:200]}"
+                    f"Step {r.step}: {r.tool}({r.args_brief}) -> {'OK' if r.ok else 'ERR'} ({mad_s}) | {r.result_full[:180]}"
                 )
             messages.append(
                 {
@@ -250,23 +374,44 @@ class ComputerUseAgent:
                 }
             )
 
-        # Sliding 2-frame visual window: previous step frame (if available) + current frame
-        if digests:
-            last_d = digests[-1]
-            prev_content: list[dict[str, Any]] = [
-                {
-                    "type": "text",
-                    "text": (
-                        f"【上一步执行结果】Step {last_d.step}: {last_d.tool}({last_d.args_brief}) -> "
-                        f"{'OK' if last_d.ok else 'ERR'} (effect_mad={last_d.effect_mad})\n{last_d.result_brief}"
-                    ),
-                }
-            ]
-            if last_d.jpeg_bytes:
-                url_prev = compress_image_to_data_url(last_d.jpeg_bytes, max_side=1280, quality=80)
-                if url_prev:
-                    prev_content.append({"type": "image_url", "image_url": {"url": url_prev}})
-            messages.append({"role": "user", "content": prev_content})
+        # 2. Authentic OpenAI multi-turn `assistant(tool_calls) -> tool(tool_call_id)` for recent 8 steps
+        recent_records = records[-8:]
+        for r in recent_records:
+            if r.tool:
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": r.thought or "",
+                        "tool_calls": [
+                            {
+                                "id": r.tool_call_id,
+                                "type": "function",
+                                "function": {
+                                    "name": r.tool,
+                                    "arguments": json.dumps(r.args, ensure_ascii=False),
+                                },
+                            }
+                        ],
+                    }
+                )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": r.tool_call_id,
+                        "content": r.result_full[:3500],
+                    }
+                )
+            else:
+                messages.append({"role": "assistant", "content": r.thought or ""})
+                messages.append({"role": "user", "content": r.result_full[:400]})
+
+        # 3. Sliding 2-frame visual window: attach previous frame (if any) + current frame
+        user_parts: list[dict[str, Any]] = []
+        if recent_records and recent_records[-1].jpeg_bytes:
+            prev_url = compress_image_to_data_url(recent_records[-1].jpeg_bytes, max_side=1280, quality=80)
+            if prev_url:
+                user_parts.append({"type": "text", "text": f"【上一帧画面（Step {recent_records[-1].step} 执行前）】"})
+                user_parts.append({"type": "image_url", "image_url": {"url": prev_url}})
 
         uia_brief = format_uia_brief(current_obs.uia_elements, current_obs, limit=40)
         cur_text = (
@@ -279,11 +424,11 @@ class ComputerUseAgent:
                 "\n\n🚨【主人刚刚发来最新实时修改/纠偏指令，请立即按此转向执行】：\n"
                 + "\n".join(f"> {s}" for s in fresh_steerings)
             )
-        cur_content: list[dict[str, Any]] = [{"type": "text", "text": cur_text}]
+        user_parts.append({"type": "text", "text": cur_text})
         cur_url = compress_image_to_data_url(current_obs.jpeg_bytes, max_side=1280, quality=80)
         if cur_url:
-            cur_content.append({"type": "image_url", "image_url": {"url": cur_url}})
-        messages.append({"role": "user", "content": cur_content})
+            user_parts.append({"type": "image_url", "image_url": {"url": cur_url}})
+        messages.append({"role": "user", "content": user_parts})
         return messages
 
     async def _deliver_verified_artifacts(
@@ -325,6 +470,16 @@ class ComputerUseAgent:
             )
         return verified
 
+    async def _notify_pause(self, owner_id: str, text: str) -> None:
+        if self.gateway is not None and owner_id:
+            try:
+                await self.gateway.send_text_async(owner_id, text)
+                return
+            except Exception:
+                pass
+        if self.event_bus is not None:
+            self.event_bus.emit("feishu_out", msg_type="text", text=text, source="v2_harness")
+
     async def run(
         self,
         goal: str,
@@ -343,20 +498,22 @@ class ComputerUseAgent:
         trace_file = trace_dir / "trace.jsonl"
 
         self._cancel_requested = False
+        self._pause_requested = False
         self._running = True
+        self._gate_event.clear()
         self._drain_steerings()
 
         all_tools = self.driver.tool_schemas() + _harness_meta_tool_schemas()
         steerings: list[str] = []
-        digests: list[_StepDigest] = []
-        consecutive_stagnant = 0
-        consecutive_errors = 0
+        records: list[_StepRecord] = []
+        no_progress_streak = 0
         flash_calls = 0
         pro_calls = 0
         stagnant_steps = 0
         steps_taken = 0
+        last_result_brief = ""
         final_status = "max_steps"
-        final_summary = f"达到最大步数上限（{self.max_steps} 步），任务未显式完结。"
+        final_summary = f"达到安全防爆上限（{self.safety_max_steps} 步），任务未显式完结。"
         verified_deliverables: list[Path] = []
 
         if initial_files:
@@ -369,10 +526,25 @@ class ComputerUseAgent:
             except OSError:
                 pass
 
+        self._emit_agent_step(
+            run_id=run_id,
+            state="running",
+            step=0,
+            no_progress_streak=0,
+            pause_threshold=self.no_progress_pause_threshold,
+            tier="flash",
+            model="",
+            thought="正在观察初始画面…",
+            next_tool="",
+            next_args_brief="",
+            last_result_brief="",
+            effect_mad=None,
+        )
+
         try:
             current_obs = await self.driver.observe_screen(scope="full", include_uia=True)
 
-            for step_idx in range(1, self.max_steps + 1):
+            for step_idx in range(1, self.safety_max_steps + 1):
                 steps_taken = step_idx
                 step_t0 = time.perf_counter()
 
@@ -385,6 +557,7 @@ class ComputerUseAgent:
                     else:
                         fresh_steerings.append(item)
                         steerings.append(item)
+                        no_progress_streak = 0
 
                 if self._cancel_requested:
                     final_status = "cancelled"
@@ -398,14 +571,12 @@ class ComputerUseAgent:
                 except OSError:
                     pass
 
-                # 2. Decide Fast vs Slow cognitive tier
+                # 2. Fast vs Slow cognitive tier routing
                 escalation_reason = ""
                 if fresh_steerings:
                     escalation_reason = "live_steering"
-                elif consecutive_stagnant >= 2:
-                    escalation_reason = f"stagnant_{consecutive_stagnant}"
-                elif consecutive_errors >= 2:
-                    escalation_reason = f"tool_errors_{consecutive_errors}"
+                elif no_progress_streak >= 2:
+                    escalation_reason = f"no_progress_{no_progress_streak}"
 
                 tier = "pro" if escalation_reason else "flash"
                 sys_prompt = self._build_system_prompt(
@@ -417,7 +588,7 @@ class ComputerUseAgent:
                 )
                 msgs = self._build_messages(
                     system_prompt=sys_prompt,
-                    digests=digests,
+                    records=records,
                     current_obs=current_obs,
                     fresh_steerings=fresh_steerings,
                 )
@@ -429,7 +600,21 @@ class ComputerUseAgent:
                     flash_calls += 1
 
                 if not llm_resp.tool_calls:
-                    consecutive_errors += 1
+                    no_progress_streak += 1
+                    stagnant_steps += 1
+                    last_result_brief = f"模型未调用工具：{llm_resp.thought[:160]}"
+                    self._emit_agent_step(
+                        state="running",
+                        step=step_idx,
+                        no_progress_streak=no_progress_streak,
+                        tier=llm_resp.tier,
+                        model=llm_resp.model,
+                        thought=llm_resp.thought[:300],
+                        next_tool="",
+                        next_args_brief="",
+                        last_result_brief=last_result_brief,
+                        effect_mad=None,
+                    )
                     _append_trace(
                         {
                             "step": step_idx,
@@ -442,29 +627,70 @@ class ComputerUseAgent:
                             "mapped_px": None,
                             "guardrail_verdict": "none",
                             "effect_mad": None,
-                            "stagnant": False,
+                            "stagnant": True,
                             "steering_injected": fresh_steerings,
                             "elapsed_ms": round((time.perf_counter() - step_t0) * 1000.0, 1),
                         }
                     )
-                    digests.append(
-                        _StepDigest(
+                    records.append(
+                        _StepRecord(
                             step=step_idx,
-                            tool="no_tool",
+                            tool_call_id=f"no_tool_{step_idx}",
+                            thought=llm_resp.thought,
+                            tool="",
+                            args={},
                             args_brief="",
                             ok=False,
                             effect_mad=None,
-                            result_brief=f"模型未调用工具：{llm_resp.thought[:120]}",
+                            result_full="未调用任何工具。请调用设备原子工具、finish 或 request_human_handoff。",
                             jpeg_bytes=current_obs.jpeg_bytes,
                         )
                     )
+                    if no_progress_streak >= self.no_progress_pause_threshold:
+                        await self._notify_pause(
+                            owner_id,
+                            f"⏸️ 连续 {no_progress_streak} 步无进展已自动暂停，请发提示纠偏或点击「继续 / 单步放行 / 停止任务」。",
+                        )
+                        dec = await self._wait_for_gate("paused_no_progress")
+                        if dec == "stop" or self._cancel_requested:
+                            final_status = "cancelled"
+                            final_summary = "主人已停止暂停中的任务。"
+                            break
+                        no_progress_streak = 0
                     continue
 
                 tc = llm_resp.tool_calls[0]
                 tname = tc.name
                 targs = tc.arguments
+                args_brief = json.dumps(targs, ensure_ascii=False)[:140]
 
-                # 3. Handle Harness Meta-Tools (`finish`, `request_human_handoff`)
+                # Emit pre-execution `agent_step` so Qt6 panel shows real-time thought & next tool BEFORE acting!
+                self._emit_agent_step(
+                    state="running",
+                    step=step_idx,
+                    no_progress_streak=no_progress_streak,
+                    tier=llm_resp.tier,
+                    model=llm_resp.model,
+                    thought=llm_resp.thought[:300],
+                    next_tool=tname,
+                    next_args_brief=args_brief,
+                    last_result_brief=last_result_brief,
+                    effect_mad=(records[-1].effect_mad if records else None),
+                )
+
+                # Pause / Single-Step Gate BEFORE tool execution (never holds SeatLock)
+                if self._step_mode == "step" or self._pause_requested:
+                    gate_state = "waiting_step" if self._step_mode == "step" else "paused"
+                    dec = await self._wait_for_gate(gate_state)
+                    if dec == "stop" or self._cancel_requested:
+                        final_status = "cancelled"
+                        final_summary = "主人已停止当前任务。"
+                        break
+                    if dec == "steering":
+                        continue
+                    self._emit_agent_step(state="running")
+
+                # 3. Harness Meta-Tools (`finish`, `request_human_handoff`)
                 if tname == "finish":
                     fin_sum = str(targs.get("summary") or llm_resp.thought or "任务已完成").strip()
                     raw_delivs = targs.get("deliverable_paths") or []
@@ -546,15 +772,17 @@ class ComputerUseAgent:
                         }
                     )
                     if mv.status == "superseded":
-                        # Live steering cancelled pending approval -> continue loop so next turn reads steering!
-                        digests.append(
-                            _StepDigest(
+                        records.append(
+                            _StepRecord(
                                 step=step_idx,
+                                tool_call_id=tc.id,
+                                thought=llm_resp.thought,
                                 tool=tname,
-                                args_brief=json.dumps(targs, ensure_ascii=False)[:80],
+                                args=targs,
+                                args_brief=args_brief,
                                 ok=False,
                                 effect_mad=None,
-                                result_brief=mv.reason,
+                                result_full=mv.reason,
                                 jpeg_bytes=current_obs.jpeg_bytes,
                             )
                         )
@@ -574,7 +802,6 @@ class ComputerUseAgent:
                 except Exception as exc:
                     res = ToolExecResult(ok=False, summary=f"工具执行异常：{exc}")
 
-                # Save red crosshair click diagnostic image
                 if res.mapped_px is not None and prev_obs.jpeg_bytes:
                     try:
                         cross_jpg = _draw_click_crosshair(
@@ -585,18 +812,28 @@ class ComputerUseAgent:
                     except OSError:
                         pass
 
-                stagnant = res.effect_mad is not None and res.effect_mad < 0.8
+                call_sig = _canonical_call_sig(tname, targs)
+                out_hash = _short_hash(res.summary) if tname in ("run_shell", "read_text_file") else ""
+                prev_rec = records[-1] if records else None
+                stagnant, repeated = self._is_no_progress(
+                    tool_name=tname,
+                    call_sig=call_sig,
+                    output_hash=out_hash,
+                    res=res,
+                    prev_record=prev_rec,
+                )
+
+                result_text = res.summary[:3400]
+                if repeated:
+                    result_text += _REPEATED_WARNING
+
                 if stagnant:
-                    consecutive_stagnant += 1
+                    no_progress_streak += 1
                     stagnant_steps += 1
-                elif res.effect_mad is not None:
-                    consecutive_stagnant = 0
-
-                if not res.ok:
-                    consecutive_errors += 1
                 else:
-                    consecutive_errors = 0
+                    no_progress_streak = 0
 
+                last_result_brief = result_text[:200]
                 _append_trace(
                     {
                         "step": step_idx,
@@ -615,23 +852,51 @@ class ComputerUseAgent:
                     }
                 )
 
-                digests.append(
-                    _StepDigest(
+                records.append(
+                    _StepRecord(
                         step=step_idx,
+                        tool_call_id=tc.id,
+                        thought=llm_resp.thought,
                         tool=tname,
-                        args_brief=json.dumps(targs, ensure_ascii=False)[:80],
+                        args=targs,
+                        args_brief=args_brief,
                         ok=res.ok,
                         effect_mad=res.effect_mad,
-                        result_brief=res.summary[:1400],
+                        result_full=result_text,
                         jpeg_bytes=prev_obs.jpeg_bytes,
+                        call_sig=call_sig,
+                        output_hash=out_hash,
                     )
                 )
 
                 if res.observation is not None:
                     current_obs = res.observation
 
+                # 6. Progress-driven auto-pause (after reaching threshold, pause instead of killing!)
+                if no_progress_streak >= self.no_progress_pause_threshold:
+                    await self._notify_pause(
+                        owner_id,
+                        (
+                            f"⏸️ 连续无进展（{no_progress_streak}/{self.no_progress_pause_threshold}）已自动暂停，"
+                            "请发提示纠偏，或在桌面端点击「继续 / 单步放行 / 停止任务」。"
+                        ),
+                    )
+                    dec = await self._wait_for_gate("paused_no_progress")
+                    if dec == "stop" or self._cancel_requested:
+                        final_status = "cancelled"
+                        final_summary = "主人已停止无进展暂停中的任务。"
+                        break
+                    no_progress_streak = 0
+
         finally:
             self._running = False
+            self._emit_agent_step(
+                state="idle",
+                no_progress_streak=0,
+                next_tool="",
+                next_args_brief="",
+                last_result_brief=final_summary[:200],
+            )
             summary_payload = {
                 "run_id": run_id,
                 "goal": goal,

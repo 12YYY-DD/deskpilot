@@ -257,7 +257,7 @@ class WindowsDesktopDriver(DeviceDriver):
                 "type": "function",
                 "function": {
                     "name": "run_shell",
-                    "description": "执行 UTF-8 PowerShell 5.1 命令（调音量、查文件、列目录、读写文本等确定性操作，15s 超时）。",
+                    "description": "执行 UTF-8 PowerShell 5.1 命令（调音量、查文件、列目录、写文件等确定性操作，15s 超时；读长文本文件请改用 read_text_file）。",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -265,6 +265,22 @@ class WindowsDesktopDriver(DeviceDriver):
                             "reason": {"type": "string"},
                         },
                         "required": ["command"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_text_file",
+                    "description": "纯 Python UTF-8 分页读取本地文本/Markdown/JSON/代码文件（支持 offset 与 max_chars=200~8000，返回 total_chars/next_offset/eof），避免用 PowerShell 截断循环。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "description": "本地文件绝对路径"},
+                            "offset": {"type": "integer", "default": 0, "description": "起始字符偏移量"},
+                            "max_chars": {"type": "integer", "default": 4000, "description": "本次最多读取字符数（200~8000）"},
+                        },
+                        "required": ["path"],
                     },
                 },
             },
@@ -593,7 +609,14 @@ class WindowsDesktopDriver(DeviceDriver):
             except subprocess.TimeoutExpired:
                 return ToolExecResult(ok=False, summary="PowerShell 命令执行超时（>15s）。")
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            out_clip = stdout[:1800]
+            total_out = len(stdout)
+            if total_out > 3500:
+                out_clip = (
+                    stdout[:3500]
+                    + f"\n...[输出已截断：共 {total_out} 字符，仅展示前 3500 字符；读长文件请改用 read_text_file(path, offset=...)]"
+                )
+            else:
+                out_clip = stdout
             err_clip = stderr[:800]
             ok = rc == 0
             detail = f"rc={rc} ({elapsed_ms:.0f}ms)"
@@ -604,7 +627,43 @@ class WindowsDesktopDriver(DeviceDriver):
             return ToolExecResult(
                 ok=ok,
                 summary=detail,
-                data={"rc": rc, "stdout": out_clip, "stderr": err_clip},
+                data={"rc": rc, "stdout": out_clip, "stderr": err_clip, "total_stdout_chars": total_out},
+            )
+
+        if name == "read_text_file":
+            raw_path = str(args.get("path") or "").strip()
+            if not raw_path:
+                return ToolExecResult(ok=False, summary="read_text_file 失败：path 不能为空。")
+            p = Path(raw_path)
+            if not p.is_file():
+                return ToolExecResult(ok=False, summary=f"read_text_file 失败：文件不存在 ({raw_path})。")
+            offset = max(0, int(args.get("offset", 0) or 0))
+            max_chars = max(200, min(8000, int(args.get("max_chars", 4000) or 4000)))
+            try:
+                full_text = await asyncio.to_thread(p.read_text, "utf-8", "replace")
+            except OSError as exc:
+                return ToolExecResult(ok=False, summary=f"read_text_file 读取异常：{exc}")
+            total_chars = len(full_text)
+            chunk = full_text[offset : offset + max_chars]
+            returned_chars = len(chunk)
+            next_offset = offset + returned_chars
+            eof = next_offset >= total_chars
+            header = (
+                f"文件：{p} | total_chars={total_chars}, offset={offset}, "
+                f"returned={returned_chars}, next_offset={next_offset}, eof={eof}"
+            )
+            return ToolExecResult(
+                ok=True,
+                summary=f"{header}\n---\n{chunk}",
+                data={
+                    "path": str(p),
+                    "total_chars": total_chars,
+                    "offset": offset,
+                    "returned_chars": returned_chars,
+                    "next_offset": next_offset,
+                    "eof": eof,
+                    "content": chunk,
+                },
             )
 
         return ToolExecResult(ok=False, summary=f"未知设备工具：{name}")

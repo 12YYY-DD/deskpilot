@@ -113,8 +113,13 @@ flowchart TB
 
 ---
 
-## 五、已拍板的 3 项决策记录（2026-12-02 锁定）
+## 五、已拍板的 3 项决策记录与真机诊断实验台账
 
 1. **旧代码彻底清理**：在 `feat/v2-expert-harness` 上直接删除旧规则模块（`im_messenger.py`、`domain_executors.py`、`stage_runner.py`、`blackboard.py`、`scheduler.py` 及旧适配器），仅保留前后端核心处理逻辑与物理器官（`native/`、`desktop_qt/`、`gateway_feishu.py`、`asr_local.py`、`ipc_server.py`、`telemetry.py`、`config.py`、`core_bridge.py`、瘦身后的 `guardrails.py`）。
 2. **首次核心目标与诊断验收标准**：先打造「能在 Windows 上独立完成陌生任务的操作者」，通过**临时选陌生软件 + 明确产物任务 + 中途改要求 + 交回真实产物**的真机实验，配合每步四维诊断记录（`观察/决策/记忆/执行生效 MAD`），精准暴露真实短板以指导下一批示范采集与自训学习。
-3. **开工顺序**：Step 0 已完成（`fa8d4f2` + `cf91be6`），现直接启动 **Phase 8A**。
+3. **开工顺序**：Step 0 已完成（`fa8d4f2` + `cf91be6`），现进入 **Phase 8A.2 迭代**。
+4. **真机诊断实验 #1 复盘（2026-12-02 `run_20261202_164541_ff0496`，Notion 读交接文档写总结）**：
+   - **四维短板精准定位（不是任务太复杂，而是 3 个 Harness 机制短板）**：
+     1. **伪多轮对话结构**：`_build_messages` 把历史拼成了连续 3 条 `user` 消息，缺少真实的 `assistant(tool_calls) -> tool(result)` 对话轮次，导致 `deepseek-flash` 失忆并在第 8-24 步连续 **18 次重复调用同一条 `run_shell`**（`Get-Content` 实际 `rc=0` 已成功，却因 1400 字无声截断让模型反复重读）；
+     2. **进展检测盲区**：`run_shell` 的 `effect_mad=None` 永远不触发 `stagnant`，导致 18 次死循环中 `stagnant_steps=0`、`pro_calls=0`（`deepseek-v4-pro` 一次都未介入）；
+     3. **控制机制演进**：按主人决策，废弃固定 25 步硬切，升级为**「有进展就继续、无进展即暂停（先升 `v4-pro` 破局，仍无进展自动暂停）」**，并给 Qt 6.9.3 客户端增加**实时思考过程预览、单步放行 / 自动切换、暂停 / 继续 / 随时停止当前任务**运行面板。

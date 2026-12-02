@@ -227,6 +227,52 @@ class DeskPilotApp:
 
         self._active_agent: ComputerUseAgent | None = None
         self._active_task: asyncio.Task[AgentRunResult] | None = None
+        self.step_mode: str = "auto"
+
+    def set_step_mode(self, mode: str) -> str:
+        norm = "step" if str(mode).strip().lower() == "step" else "auto"
+        self.step_mode = norm
+        if self._active_agent is not None and self._active_agent.is_running:
+            self._active_agent.set_step_mode(norm)
+        elif self.event_bus is not None:
+            self.event_bus.emit("agent_step", **self.get_agent_runtime_state())
+        return norm
+
+    def control_active_agent(self, action: str) -> dict[str, Any]:
+        act = str(action or "").strip().lower()
+        agent = self._active_agent
+        if agent is None or not agent.is_running:
+            return {"ok": False, "action": act, "detail": "当前没有运行中的专家任务", "state": self.get_agent_runtime_state()}
+        if act == "pause":
+            agent.request_pause()
+        elif act == "resume":
+            agent.request_resume()
+        elif act == "step_once":
+            agent.request_step_once()
+        elif act == "stop":
+            agent.request_stop()
+        else:
+            return {"ok": False, "action": act, "detail": f"未知控制动作：{act}", "state": agent.runtime_state()}
+        return {"ok": True, "action": act, "state": agent.runtime_state()}
+
+    def get_agent_runtime_state(self) -> dict[str, Any]:
+        if self._active_agent is not None and self._active_agent.is_running:
+            return self._active_agent.runtime_state()
+        return {
+            "run_id": "",
+            "state": "idle",
+            "step": 0,
+            "no_progress_streak": 0,
+            "pause_threshold": 4,
+            "tier": "flash",
+            "model": "",
+            "thought": "",
+            "next_tool": "",
+            "next_args_brief": "",
+            "last_result_brief": "",
+            "effect_mad": None,
+            "step_mode": self.step_mode,
+        }
 
     def set_default_agent(self, default_agent: str) -> str:
         canonical = normalize_agent_name(default_agent)
@@ -316,6 +362,7 @@ class DeskPilotApp:
             event_bus=self.event_bus,
             deliverables_root=self.config.paths.resolved_deliverables_dir(),
             logs_root=self.config.paths.resolved_logs_dir(),
+            step_mode=self.step_mode,
         )
         self._active_agent = agent
 

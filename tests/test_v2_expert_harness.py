@@ -186,7 +186,7 @@ async def test_gate1_device_driver_and_coordinates() -> None:
     sched = DesktopSeatScheduler(core)  # type: ignore[arg-type]
     driver = WindowsDesktopDriver(core, sched, settle_delay_s=0.0, ps_runner_fn=lambda cmd, t: (0, f"ran:{cmd}", ""))  # type: ignore[arg-type]
 
-    assert len(driver.tool_schemas()) == 10
+    assert len(driver.tool_schemas()) == 11
     obs_res = await driver.execute_tool("observe_screen", {"scope": "window", "target_hint": "DemoApp"})
     assert obs_res.ok and obs_res.observation is not None and obs_res.observation.hwnd == 77
     assert ("focus", 77) in ops
@@ -203,7 +203,20 @@ async def test_gate1_device_driver_and_coordinates() -> None:
     sh_res = await driver.execute_tool("run_shell", {"command": "Write-Output ok"})
     assert sh_res.ok and "ran:Write-Output ok" in sh_res.summary
 
-    print("[Gate 1] DeviceDriver 0..1000 mapping, effect_mad & 10 atomic tools -> PASS")
+    # Verify run_shell >3500 char truncation notice & read_text_file pagination
+    driver_long = WindowsDesktopDriver(core, sched, settle_delay_s=0.0, ps_runner_fn=lambda cmd, t: (0, "X" * 4200, ""))  # type: ignore[arg-type]
+    sh_long = await driver_long.execute_tool("run_shell", {"command": "Get-Content huge.txt"})
+    assert sh_long.ok and "[输出已截断" in sh_long.summary and "read_text_file" in sh_long.summary
+
+    with tempfile.TemporaryDirectory(prefix="deskpilot_v2_rtf_") as td:
+        sample_p = Path(td) / "long_doc.txt"
+        sample_p.write_text("0123456789" * 40, encoding="utf-8")  # 400 chars
+        p1 = await driver.execute_tool("read_text_file", {"path": str(sample_p), "offset": 0, "max_chars": 250})
+        assert p1.ok and p1.data["returned_chars"] == 250 and p1.data["eof"] is False and p1.data["next_offset"] == 250
+        p2 = await driver.execute_tool("read_text_file", {"path": str(sample_p), "offset": 250, "max_chars": 250})
+        assert p2.ok and p2.data["returned_chars"] == 150 and p2.data["eof"] is True
+
+    print("[Gate 1] DeviceDriver 0..1000 mapping, effect_mad, read_text_file pagination & 11 atomic tools -> PASS")
 
 
 # =============================================================================
@@ -356,6 +369,7 @@ async def test_gate3_agent_loop_escalation_steering_and_trace() -> None:
         seen_tiers: list[str] = []
         seen_image_counts: list[int] = []
         seen_steering_prompts: list[str] = []
+        saw_authentic_tool_pair = {"ok": False}
 
         class _ScriptedOpenAI:
             def __init__(self) -> None:
@@ -366,10 +380,14 @@ async def test_gate3_agent_loop_escalation_steering_and_trace() -> None:
                 self.step += 1
                 model = kwargs["model"]
                 seen_tiers.append("pro" if "pro" in model else "flash")
+                msgs_in = kwargs["messages"]
+                for i in range(len(msgs_in) - 1):
+                    if msgs_in[i].get("role") == "assistant" and msgs_in[i].get("tool_calls") and msgs_in[i + 1].get("role") == "tool":
+                        saw_authentic_tool_pair["ok"] = True
                 # Count image_url blocks across all messages (MUST NEVER exceed 2!)
                 img_cnt = 0
                 full_text = ""
-                for m in kwargs["messages"]:
+                for m in msgs_in:
                     c = m.get("content")
                     if isinstance(c, str):
                         full_text += c + "\n"
@@ -422,6 +440,7 @@ async def test_gate3_agent_loop_escalation_steering_and_trace() -> None:
 
         res = await agent.run("用陌生软件导出一个文件", owner_id="ou_v2", default_agent="antigravity")
         assert res.ok and res.status == "finished", f"Expected finished, got {res}"
+        assert saw_authentic_tool_pair["ok"], "Messages MUST use authentic assistant(tool_calls) -> tool pairs!"
         assert seen_tiers == ["flash", "flash", "pro", "flash", "pro"], f"Expected flash,flash,pro,flash,pro, got {seen_tiers}"
         assert max(seen_image_counts) <= 2, f"Sliding 2-frame window violated: {seen_image_counts}"
         assert "@(700,833)" in seen_steering_prompts[0], f"Step 1 prompt MUST include UIA normalized @(nx,ny) coords! got: {seen_steering_prompts[0][:400]}"
@@ -439,7 +458,103 @@ async def test_gate3_agent_loop_escalation_steering_and_trace() -> None:
         summary = json.loads((res.trace_dir / "summary.json").read_text(encoding="utf-8"))
         assert summary["flash_calls"] == 3 and summary["pro_calls"] == 2 and summary["steering_count"] == 1
 
-    print("[Gate 3] ComputerUseAgent: 2-frame_window+stagnant->pro+live_steering+deliverable+4D_trace -> PASS")
+        # 3b. Repeated identical run_shell -> stagnant on 2nd call -> pro escalation -> auto-pause at 4 -> steering resumes!
+        rep_tiers: list[str] = []
+        rep_tool_warnings: list[str] = []
+
+        class _RepeatShellLLM:
+            def __init__(self) -> None:
+                self.n = 0
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+            async def _create(self, **kwargs: Any) -> Any:
+                self.n += 1
+                rep_tiers.append("pro" if "pro" in kwargs["model"] else "flash")
+                for m in kwargs["messages"]:
+                    if m.get("role") == "tool" and "严禁再次重复" in str(m.get("content", "")):
+                        rep_tool_warnings.append(str(m["content"]))
+                if self.n <= 5:
+                    tc = SimpleNamespace(id=f"rep_{self.n}", function=SimpleNamespace(name="run_shell", arguments=json.dumps({"command": "echo same"})))
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="重复命令", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=50, completion_tokens=10))
+                tc = SimpleNamespace(id="rep_fin", function=SimpleNamespace(name="finish", arguments=json.dumps({"summary": "恢复后完成"})))
+                return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="完成", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=50, completion_tokens=10))
+
+        agent_rep = ComputerUseAgent(
+            driver,
+            HarnessLLMClient(cfg.deepseek, client=_RepeatShellLLM(), event_bus=bus),
+            mw,
+            gateway=gw,
+            event_bus=bus,
+            deliverables_root=td_path / "deliverables",
+            logs_root=td_path / "logs",
+            no_progress_pause_threshold=4,
+        )
+        run_task = asyncio.create_task(agent_rep.run("测试重复停滞自动暂停", owner_id="ou_v2"))
+        paused_seen = False
+        for _ in range(100):
+            if agent_rep.runtime_state()["state"] == "paused_no_progress":
+                paused_seen = True
+                agent_rep.inject_steering("不要重复了，直接调用 finish")
+                break
+            await asyncio.sleep(0.02)
+        res_rep = await asyncio.wait_for(run_task, timeout=5.0)
+        assert paused_seen, "Agent MUST auto-pause into paused_no_progress after 4 consecutive stagnant steps!"
+        assert rep_tool_warnings, "Repeated identical run_shell MUST inject explicit repeat warning into tool output!"
+        assert "pro" in rep_tiers, f"Repeated stagnant calls MUST escalate to pro, got {rep_tiers}"
+        assert res_rep.ok and res_rep.status == "finished"
+
+        # 3c. Single-step mode (`step_mode="step"`): suspends in `waiting_step` before tool exec until step_once/stop!
+        executed_in_step_mode = {"n": 0}
+        orig_exec = driver.execute_tool
+
+        async def _spy_exec(tname: str, targs: dict[str, Any]) -> Any:
+            if tname == "run_shell":
+                executed_in_step_mode["n"] += 1
+            return await orig_exec(tname, targs)
+
+        driver.execute_tool = _spy_exec  # type: ignore[method-assign]
+        try:
+            class _StepLLM:
+                def __init__(self) -> None:
+                    self.n = 0
+                    self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+                async def _create(self, **kwargs: Any) -> Any:
+                    self.n += 1
+                    tc = SimpleNamespace(id=f"st_{self.n}", function=SimpleNamespace(name="run_shell", arguments=json.dumps({"command": f"echo step{self.n}"})))
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=f"准备第{self.n}步", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=40, completion_tokens=10))
+
+            agent_step = ComputerUseAgent(
+                driver,
+                HarnessLLMClient(cfg.deepseek, client=_StepLLM(), event_bus=bus),
+                mw,
+                gateway=gw,
+                event_bus=bus,
+                deliverables_root=td_path / "deliverables",
+                logs_root=td_path / "logs",
+                step_mode="step",
+            )
+            step_task = asyncio.create_task(agent_step.run("单步测试", owner_id="ou_v2"))
+            for _ in range(100):
+                if agent_step.runtime_state()["state"] == "waiting_step":
+                    break
+                await asyncio.sleep(0.02)
+            assert agent_step.runtime_state()["state"] == "waiting_step"
+            assert executed_in_step_mode["n"] == 0, "Tool MUST NOT execute before step_once in step mode!"
+
+            agent_step.request_step_once()
+            for _ in range(100):
+                if executed_in_step_mode["n"] == 1 and agent_step.runtime_state()["state"] == "waiting_step":
+                    break
+                await asyncio.sleep(0.02)
+            assert executed_in_step_mode["n"] == 1
+            agent_step.request_stop()
+            res_step = await asyncio.wait_for(step_task, timeout=5.0)
+            assert res_step.status == "cancelled"
+        finally:
+            driver.execute_tool = orig_exec  # type: ignore[method-assign]
+
+    print("[Gate 3] ComputerUseAgent: true_multi_turn+2frame+auto_pause_no_progress+step_gate+4D_trace -> PASS")
 
 
 # =============================================================================
@@ -506,13 +621,29 @@ async def test_gate4_golden_base_protections() -> None:
                 rejected = exc.code == 4001
             assert rejected, "Wrong IPC token MUST be rejected with 4001!"
 
+            async def _recv_resp(ws: Any, req_id: str) -> tuple[str, dict[str, Any]]:
+                for _ in range(10):
+                    raw_msg = await asyncio.wait_for(ws.recv(), timeout=3.0)
+                    obj = json.loads(raw_msg)
+                    if obj.get("type") == "resp" and obj.get("id") == req_id:
+                        return raw_msg, obj
+                raise AssertionError(f"Did not receive resp id={req_id}")
+
             async with ws_connect(f"ws://127.0.0.1:{port}/?token={ipc.auth_token}") as ws:
-                await ws.send(json.dumps({"type": "cmd", "id": "1", "method": "get_snapshot", "params": {}}))
-                raw = await asyncio.wait_for(ws.recv(), timeout=3.0)
-                resp = json.loads(raw)
+                await ws.send(json.dumps({"type": "cmd", "id": "1", "method": "set_step_mode", "params": {"step_mode": "step"}}))
+                _, r_mode = await _recv_resp(ws, "1")
+                assert r_mode["ok"] and r_mode["data"]["step_mode"] == "step"
+
+                await ws.send(json.dumps({"type": "cmd", "id": "2", "method": "agent_control", "params": {"action": "pause"}}))
+                _, r_ctrl = await _recv_resp(ws, "2")
+                assert r_ctrl["ok"] and "state" in r_ctrl["data"]
+
+                await ws.send(json.dumps({"type": "cmd", "id": "3", "method": "get_snapshot", "params": {}}))
+                raw, resp = await _recv_resp(ws, "3")
                 assert resp["ok"] and "sk-secret-abc" not in raw
+                assert resp["data"]["agent_runtime"]["step_mode"] == "step"
             snap_disk = (logs_dir / "ui_state_snapshot.json").read_text(encoding="utf-8")
-            assert "sk-secret-abc" not in snap_disk
+            assert "sk-secret-abc" not in snap_disk and '"agent_runtime"' in snap_disk
         finally:
             await ipc.stop()
 

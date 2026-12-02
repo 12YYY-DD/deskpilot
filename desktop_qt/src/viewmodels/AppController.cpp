@@ -194,6 +194,44 @@ void AppController::takeScreenshot() {
     });
 }
 
+void AppController::setStepMode(const QString& mode) {
+    QJsonObject params;
+    params.insert(QStringLiteral("step_mode"), mode);
+    m_ipc.sendCommand(QStringLiteral("set_step_mode"), params, [this](bool ok, const QJsonValue& data, const QString& err) {
+        if (ok && data.isObject()) {
+            m_snapshot.agentRuntime.stepMode = data.toObject().value(QLatin1String("step_mode")).toString(QStringLiteral("auto"));
+            emit snapshotUpdated(m_snapshot);
+            emit statusMessage(m_snapshot.agentRuntime.stepMode == QLatin1String("step")
+                                   ? QStringLiteral("已切换为「单步放行」调试模式")
+                                   : QStringLiteral("已切换为「自动执行」模式"));
+        } else {
+            emit statusMessage(QStringLiteral("切换运行模式失败：%1").arg(err));
+        }
+    });
+}
+
+void AppController::controlAgent(const QString& action) {
+    QJsonObject params;
+    params.insert(QStringLiteral("action"), action);
+    m_ipc.sendCommand(QStringLiteral("agent_control"), params, [this, action](bool ok, const QJsonValue& data, const QString& err) {
+        if (ok && data.isObject()) {
+            const QJsonObject obj = data.toObject();
+            const QJsonValue stVal = obj.value(QLatin1String("state"));
+            if (stVal.isObject()) {
+                m_snapshot.agentRuntime = AgentRuntimeState::fromJson(stVal.toObject());
+                emit snapshotUpdated(m_snapshot);
+            }
+            if (!obj.value(QLatin1String("ok")).toBool(true)) {
+                emit statusMessage(obj.value(QLatin1String("detail")).toString());
+            } else {
+                emit statusMessage(QStringLiteral("已发送专家控制指令：%1").arg(action));
+            }
+        } else {
+            emit statusMessage(QStringLiteral("专家控制失败：%1").arg(err));
+        }
+    });
+}
+
 void AppController::requestSnapshot() {
     if (!m_ipc.isConnected()) return;
     m_ipc.sendCommand(QStringLiteral("get_snapshot"), {}, [this](bool ok, const QJsonValue& data, const QString&) {
@@ -253,6 +291,9 @@ void AppController::onEventReceived(qint64 seq, const QString& kind, const QStri
             m_snapshot.pendingApproval = ApprovalCardItem{};
             emit snapshotUpdated(m_snapshot);
         }
+    } else if (kind == QLatin1String("agent_step")) {
+        m_snapshot.agentRuntime = AgentRuntimeState::fromJson(payload);
+        emit snapshotUpdated(m_snapshot);
     } else if (kind == QLatin1String("service_state")) {
         const QString comp = payload.value(QLatin1String("component")).toString();
         const QString st = payload.value(QLatin1String("state")).toString();
