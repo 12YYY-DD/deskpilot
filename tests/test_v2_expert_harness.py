@@ -203,18 +203,19 @@ async def test_gate1_device_driver_and_coordinates() -> None:
     sh_res = await driver.execute_tool("run_shell", {"command": "Write-Output ok"})
     assert sh_res.ok and "ran:Write-Output ok" in sh_res.summary
 
-    # Verify run_shell >3500 char truncation notice & read_text_file pagination
-    driver_long = WindowsDesktopDriver(core, sched, settle_delay_s=0.0, ps_runner_fn=lambda cmd, t: (0, "X" * 4200, ""))  # type: ignore[arg-type]
+    # Verify run_shell >3000 char truncation notice & read_text_file(max_chars=3000) full tail retention
+    driver_long = WindowsDesktopDriver(core, sched, settle_delay_s=0.0, ps_runner_fn=lambda cmd, t: (0, "X" * 3600, ""))  # type: ignore[arg-type]
     sh_long = await driver_long.execute_tool("run_shell", {"command": "Get-Content huge.txt"})
-    assert sh_long.ok and "[输出已截断" in sh_long.summary and "read_text_file" in sh_long.summary
+    assert sh_long.ok and "[输出已截断：共 3600 字符，仅展示前 3000 字符" in sh_long.summary and "read_text_file" in sh_long.summary
 
     with tempfile.TemporaryDirectory(prefix="deskpilot_v2_rtf_") as td:
         sample_p = Path(td) / "long_doc.txt"
-        sample_p.write_text("0123456789" * 40, encoding="utf-8")  # 400 chars
-        p1 = await driver.execute_tool("read_text_file", {"path": str(sample_p), "offset": 0, "max_chars": 250})
-        assert p1.ok and p1.data["returned_chars"] == 250 and p1.data["eof"] is False and p1.data["next_offset"] == 250
-        p2 = await driver.execute_tool("read_text_file", {"path": str(sample_p), "offset": 250, "max_chars": 250})
-        assert p2.ok and p2.data["returned_chars"] == 150 and p2.data["eof"] is True
+        body_3000 = ("A" * 2988) + "TAIL_3000_OK"
+        sample_p.write_text(body_3000 + "EXTRA_END", encoding="utf-8")
+        p1 = await driver.execute_tool("read_text_file", {"path": str(sample_p), "offset": 0, "max_chars": 3000})
+        assert p1.ok and p1.data["returned_chars"] == 3000 and p1.data["eof"] is False and p1.summary.endswith("TAIL_3000_OK")
+        p2 = await driver.execute_tool("read_text_file", {"path": str(sample_p), "offset": 3000, "max_chars": 3000})
+        assert p2.ok and p2.data["returned_chars"] == 9 and p2.data["eof"] is True and "EXTRA_END" in p2.summary
 
     print("[Gate 1] DeviceDriver 0..1000 mapping, effect_mad, read_text_file pagination & 11 atomic tools -> PASS")
 
@@ -360,7 +361,7 @@ async def test_gate3_agent_loop_escalation_steering_and_trace() -> None:
                 if self.clicks >= 3:
                     self.cur_jpg = jpg_moved
 
-        long_stdout = ("A" * 300) + "_MARKER_END_350"
+        long_stdout = ("A" * 3200) + "_MARKER_END_3200"
         core = _LoopCore()
         sched = DesktopSeatScheduler(core)  # type: ignore[arg-type]
         driver = WindowsDesktopDriver(core, sched, settle_delay_s=0.0, ps_runner_fn=lambda cmd, t: (0, long_stdout, ""))  # type: ignore[arg-type]
@@ -369,6 +370,7 @@ async def test_gate3_agent_loop_escalation_steering_and_trace() -> None:
         seen_tiers: list[str] = []
         seen_image_counts: list[int] = []
         seen_steering_prompts: list[str] = []
+        seen_role_seqs: list[list[str]] = []
         saw_authentic_tool_pair = {"ok": False}
 
         class _ScriptedOpenAI:
@@ -381,6 +383,7 @@ async def test_gate3_agent_loop_escalation_steering_and_trace() -> None:
                 model = kwargs["model"]
                 seen_tiers.append("pro" if "pro" in model else "flash")
                 msgs_in = kwargs["messages"]
+                seen_role_seqs.append([str(m.get("role")) for m in msgs_in])
                 for i in range(len(msgs_in) - 1):
                     if msgs_in[i].get("role") == "assistant" and msgs_in[i].get("tool_calls") and msgs_in[i + 1].get("role") == "tool":
                         saw_authentic_tool_pair["ok"] = True
@@ -441,10 +444,11 @@ async def test_gate3_agent_loop_escalation_steering_and_trace() -> None:
         res = await agent.run("用陌生软件导出一个文件", owner_id="ou_v2", default_agent="antigravity")
         assert res.ok and res.status == "finished", f"Expected finished, got {res}"
         assert saw_authentic_tool_pair["ok"], "Messages MUST use authentic assistant(tool_calls) -> tool pairs!"
+        assert seen_role_seqs[1] == ["system", "user", "assistant", "tool", "user"], f"Step 2 role sequence violated: {seen_role_seqs[1]}"
         assert seen_tiers == ["flash", "flash", "pro", "flash", "pro"], f"Expected flash,flash,pro,flash,pro, got {seen_tiers}"
         assert max(seen_image_counts) <= 2, f"Sliding 2-frame window violated: {seen_image_counts}"
         assert "@(700,833)" in seen_steering_prompts[0], f"Step 1 prompt MUST include UIA normalized @(nx,ny) coords! got: {seen_steering_prompts[0][:400]}"
-        assert "_MARKER_END_350" in seen_steering_prompts[4], "Previous step >220-char run_shell stdout MUST be preserved!"
+        assert "[输出已截断：共 3216 字符，仅展示前 3000 字符" in seen_steering_prompts[4], "run_shell >3000 truncation notice MUST be preserved intact in tool message!"
         assert "改成输出 Markdown 报告 report_v2.md" in seen_steering_prompts[4]
         assert res.deliverables == [deliv_file]
         assert any(m["msg_type"] == "file" for m in fake_api.sent_messages), "Verified deliverable MUST be sent to Feishu!"
@@ -551,6 +555,39 @@ async def test_gate3_agent_loop_escalation_steering_and_trace() -> None:
             agent_step.request_stop()
             res_step = await asyncio.wait_for(step_task, timeout=5.0)
             assert res_step.status == "cancelled"
+
+            # 3d. Immediate stop during LLM call: request_stop() before LLM returns MUST execute 0 tools!
+            executed_after_stop = {"n": 0}
+
+            async def _spy_stop_exec(tname: str, targs: dict[str, Any]) -> Any:
+                executed_after_stop["n"] += 1
+                return await orig_exec(tname, targs)
+
+            driver.execute_tool = _spy_stop_exec  # type: ignore[method-assign]
+
+            class _SlowStopLLM:
+                def __init__(self, target_agent: ComputerUseAgent) -> None:
+                    self._ag = target_agent
+                    self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+                async def _create(self, **kwargs: Any) -> Any:
+                    await asyncio.sleep(0.05)
+                    self._ag.request_stop()
+                    tc = SimpleNamespace(id="late_1", function=SimpleNamespace(name="run_shell", arguments=json.dumps({"command": "echo should_not_run"})))
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="late", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=20, completion_tokens=5))
+
+            agent_stop = ComputerUseAgent(
+                driver,
+                HarnessLLMClient(cfg.deepseek, client=SimpleNamespace(), event_bus=bus),
+                mw,
+                gateway=gw,
+                event_bus=bus,
+                deliverables_root=td_path / "deliverables",
+                logs_root=td_path / "logs",
+            )
+            agent_stop.llm = HarnessLLMClient(cfg.deepseek, client=_SlowStopLLM(agent_stop), event_bus=bus)
+            res_stop = await agent_stop.run("测试即时停止", owner_id="ou_v2")
+            assert res_stop.status == "cancelled" and executed_after_stop["n"] == 0, f"MUST execute 0 tools after request_stop(), got {executed_after_stop}"
         finally:
             driver.execute_tool = orig_exec  # type: ignore[method-assign]
 

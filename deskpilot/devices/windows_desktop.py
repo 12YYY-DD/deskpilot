@@ -278,7 +278,7 @@ class WindowsDesktopDriver(DeviceDriver):
                         "properties": {
                             "path": {"type": "string", "description": "本地文件绝对路径"},
                             "offset": {"type": "integer", "default": 0, "description": "起始字符偏移量"},
-                            "max_chars": {"type": "integer", "default": 4000, "description": "本次最多读取字符数（200~8000）"},
+                            "max_chars": {"type": "integer", "default": 3000, "description": "本次最多读取字符数（200~6000）"},
                         },
                         "required": ["path"],
                     },
@@ -610,10 +610,10 @@ class WindowsDesktopDriver(DeviceDriver):
                 return ToolExecResult(ok=False, summary="PowerShell 命令执行超时（>15s）。")
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             total_out = len(stdout)
-            if total_out > 3500:
+            if total_out > 3000:
                 out_clip = (
-                    stdout[:3500]
-                    + f"\n...[输出已截断：共 {total_out} 字符，仅展示前 3500 字符；读长文件请改用 read_text_file(path, offset=...)]"
+                    stdout[:3000]
+                    + f"\n...[输出已截断：共 {total_out} 字符，仅展示前 3000 字符；读长文件请改用 read_text_file(path, offset=...)]"
                 )
             else:
                 out_clip = stdout
@@ -638,7 +638,7 @@ class WindowsDesktopDriver(DeviceDriver):
             if not p.is_file():
                 return ToolExecResult(ok=False, summary=f"read_text_file 失败：文件不存在 ({raw_path})。")
             offset = max(0, int(args.get("offset", 0) or 0))
-            max_chars = max(200, min(8000, int(args.get("max_chars", 4000) or 4000)))
+            max_chars = max(200, min(6000, int(args.get("max_chars", 3000) or 3000)))
             try:
                 full_text = await asyncio.to_thread(p.read_text, "utf-8", "replace")
             except OSError as exc:

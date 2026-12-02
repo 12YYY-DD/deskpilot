@@ -359,7 +359,8 @@ class ComputerUseAgent:
     ) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
 
-        # 1. Compress steps older than the recent 8-step true multi-turn window
+        # 1. Always place an opening `user` message right after `system` when `records` is non-empty
+        #    so every turn strictly obeys: system -> user -> (assistant(tool_calls) -> tool)* -> user
         if len(records) > 8:
             older_lines = []
             for r in records[:-8]:
@@ -371,6 +372,13 @@ class ComputerUseAgent:
                 {
                     "role": "user",
                     "content": "【更早步骤压缩摘要】\n" + "\n".join(older_lines),
+                }
+            )
+        elif records:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "请按系统工作记忆锚点中的目标与最新要求继续执行。",
                 }
             )
 
@@ -398,7 +406,7 @@ class ComputerUseAgent:
                     {
                         "role": "tool",
                         "tool_call_id": r.tool_call_id,
-                        "content": r.result_full[:3500],
+                        "content": r.result_full[:6500],
                     }
                 )
             else:
@@ -599,6 +607,11 @@ class ComputerUseAgent:
                 else:
                     flash_calls += 1
 
+                if self._cancel_requested:
+                    final_status = "cancelled"
+                    final_summary = "主人已停止当前任务。"
+                    break
+
                 if not llm_resp.tool_calls:
                     no_progress_streak += 1
                     stagnant_steps += 1
@@ -656,6 +669,8 @@ class ComputerUseAgent:
                             final_status = "cancelled"
                             final_summary = "主人已停止暂停中的任务。"
                             break
+                        if dec == "step_once":
+                            self._pause_requested = True
                         no_progress_streak = 0
                     continue
 
@@ -823,7 +838,7 @@ class ComputerUseAgent:
                     prev_record=prev_rec,
                 )
 
-                result_text = res.summary[:3400]
+                result_text = res.summary[:6400]
                 if repeated:
                     result_text += _REPEATED_WARNING
 
@@ -886,6 +901,8 @@ class ComputerUseAgent:
                         final_status = "cancelled"
                         final_summary = "主人已停止无进展暂停中的任务。"
                         break
+                    if dec == "step_once":
+                        self._pause_requested = True
                     no_progress_streak = 0
 
         finally:

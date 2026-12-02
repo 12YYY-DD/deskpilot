@@ -151,6 +151,20 @@ QPushButton:hover {
 QPushButton:pressed {
     background-color: rgba(219, 234, 254, 245);
 }
+QPushButton:checked {
+    background-color: #2563EB;
+    border: 1px solid #1D4ED8;
+    color: #FFFFFF;
+    font-weight: 700;
+}
+QPushButton:disabled,
+QPushButton[primary="true"]:disabled,
+QPushButton[danger="true"]:disabled {
+    background-color: rgba(226, 232, 240, 145);
+    border: 1px solid rgba(148, 163, 184, 70);
+    color: #94A3B8;
+    font-weight: 500;
+}
 
 QPushButton[primary="true"] {
     background-color: #2563EB;
