@@ -465,7 +465,7 @@ class WindowsDesktopDriver(DeviceDriver):
             px, py = norm_to_pixel(float(args["x"]), float(args["y"]), prev)
             delta = int(args.get("delta", -360))
             async with self.scheduler.acquire_desktop_seat("act-scroll", expected_hwnd=0):
-                await asyncio.to_thread(self.core.scroll, px, py, delta)
+                await asyncio.to_thread(self.core.scroll, delta=delta, x=px, y=py)
             new_frame, mad = await self._observe_after_action(prev)
             return ToolExecResult(
                 ok=True,
@@ -548,11 +548,12 @@ class WindowsDesktopDriver(DeviceDriver):
             if any(k in _FORBIDDEN_START_KEYS for k in raw_keys):
                 return ToolExecResult(ok=False, summary=f"安全拦截：禁止发送开始菜单按键 {raw_keys}。")
             prev = await self._ensure_frame()
+            need_esc = any(k in ("esc", "escape") for k in raw_keys)
             async with self.scheduler.acquire_desktop_seat("act-hotkey", expected_hwnd=0):
                 if len(raw_keys) == 1:
-                    await asyncio.to_thread(self.core.key, raw_keys[0])
+                    await asyncio.to_thread(self.core.key, raw_keys[0], allow_esc=need_esc)
                 else:
-                    await asyncio.to_thread(self.core.hotkey, raw_keys)
+                    await asyncio.to_thread(self.core.hotkey, raw_keys, allow_esc=need_esc)
             new_frame, mad = await self._observe_after_action(prev)
             return ToolExecResult(
                 ok=True,

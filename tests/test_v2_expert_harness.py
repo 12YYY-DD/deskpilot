@@ -170,11 +170,14 @@ async def test_gate1_device_driver_and_coordinates() -> None:
             ops.append(("click", (x, y, button)))
             state["frame"] = jpg_b
 
+        def scroll(self, delta: int, x: int | None = None, y: int | None = None) -> None:
+            ops.append(("scroll", (delta, x, y)))
+
         def hotkey(self, keys: list[str], allow_esc: bool = False) -> None:
-            ops.append(("hotkey", keys))
+            ops.append(("hotkey", (keys, allow_esc)))
 
         def key(self, k: str, allow_esc: bool = False) -> None:
-            ops.append(("key", k))
+            ops.append(("key", (k, allow_esc)))
 
         def paste_text_atomic(self, text: str, restore_clipboard: bool = True) -> None:
             ops.append(("paste", text))
@@ -196,6 +199,15 @@ async def test_gate1_device_driver_and_coordinates() -> None:
 
     bad_hk = await driver.execute_tool("keyboard_hotkey", {"keys": ["win", "r"]})
     assert not bad_hk.ok and "禁止" in bad_hk.summary
+
+    # Verify mouse_scroll passes delta=-600, x>0, y>0 in exact keyword order & Escape passes allow_esc=True
+    scr_res = await driver.execute_tool("mouse_scroll", {"x": 500, "y": 600, "delta": -600})
+    assert scr_res.ok
+    scroll_calls = [val for kind, val in ops if kind == "scroll"]
+    assert scroll_calls and scroll_calls[-1][0] == -600 and scroll_calls[-1][1] > 0 and scroll_calls[-1][2] > 0, f"scroll args swapped: {scroll_calls}"
+
+    esc_res = await driver.execute_tool("keyboard_hotkey", {"keys": ["escape"]})
+    assert esc_res.ok and ("key", ("escape", True)) in ops, f"Escape MUST pass allow_esc=True, ops={ops}"
 
     inp_res = await driver.execute_tool("keyboard_input", {"text": "你好世界", "clear_first": True})
     assert inp_res.ok and ("paste", "你好世界") in ops
@@ -414,7 +426,14 @@ async def test_gate3_agent_loop_escalation_steering_and_trace() -> None:
         long_stdout = ("A" * 3200) + "_MARKER_END_3200"
         core = _LoopCore()
         sched = DesktopSeatScheduler(core)  # type: ignore[arg-type]
-        driver = WindowsDesktopDriver(core, sched, settle_delay_s=0.0, ps_runner_fn=lambda cmd, t: (0, long_stdout, ""))  # type: ignore[arg-type]
+
+        def _ps_with_steering(cmd: str, t: float) -> tuple[int, str, str]:
+            # Inject Live Steering while tool executes so Step 4's run_shell completes and Step 5 receives it!
+            if "Get-ChildItem" in cmd:
+                agent.inject_steering("改成输出 Markdown 报告 report_v2.md")
+            return (0, long_stdout, "")
+
+        driver = WindowsDesktopDriver(core, sched, settle_delay_s=0.0, ps_runner_fn=_ps_with_steering)  # type: ignore[arg-type]
         mw = GuardrailMiddleware(core, gw)  # type: ignore[arg-type]
 
         seen_tiers: list[str] = []
@@ -464,8 +483,7 @@ async def test_gate3_agent_loop_escalation_steering_and_trace() -> None:
                     tc = SimpleNamespace(id="c3", function=SimpleNamespace(name="mouse_click", arguments=json.dumps({"x": 700, "y": 500, "target_desc": "换入口B"})))
                     return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="升级pro换入口B破局", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=130, completion_tokens=30))
                 if self.step == 4:
-                    # Unstuck -> back to flash; run_shell returns >300 chars stdout + inject Live Steering for step 5!
-                    agent.inject_steering("改成输出 Markdown 报告 report_v2.md")
+                    # Unstuck -> back to flash; run_shell returns >3000 chars stdout & triggers Live Steering for step 5!
                     tc = SimpleNamespace(id="c4", function=SimpleNamespace(name="run_shell", arguments=json.dumps({"command": "Get-ChildItem", "reason": "检查目录"})))
                     return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="检查目录", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=115, completion_tokens=20))
                 # Step 5: received live steering (escalated to pro) + sees full >300-char stdout -> finish!
@@ -638,6 +656,67 @@ async def test_gate3_agent_loop_escalation_steering_and_trace() -> None:
             agent_stop.llm = HarnessLLMClient(cfg.deepseek, client=_SlowStopLLM(agent_stop), event_bus=bus)
             res_stop = await agent_stop.run("测试即时停止", owner_id="ou_v2")
             assert res_stop.status == "cancelled" and executed_after_stop["n"] == 0, f"MUST execute 0 tools after request_stop(), got {executed_after_stop}"
+
+            # 3e. Mid-LLM Live Steering preemption near no_progress_pause_threshold:
+            #     Even at no_progress_streak == threshold - 1, steering injected before LLM returns MUST:
+            #     (a) execute stale tool 0 times; (b) NEVER enter paused_no_progress; (c) consume steering next turn!
+            stale_execs = {"n": 0}
+            saw_paused_event = {"hit": False}
+            preempt_prompts: list[str] = []
+
+            def _watch_bus(ev: Any) -> None:
+                if ev.kind == "agent_step" and ev.payload.get("state") == "paused_no_progress":
+                    saw_paused_event["hit"] = True
+
+            unsub_watch = bus.subscribe(_watch_bus)
+            try:
+                async def _spy_preempt(tname: str, targs: dict[str, Any]) -> Any:
+                    if targs.get("command") == "echo stale_should_not_run":
+                        stale_execs["n"] += 1
+                    return await orig_exec(tname, targs)
+
+                driver.execute_tool = _spy_preempt  # type: ignore[method-assign]
+
+                class _PreemptSteeringLLM:
+                    def __init__(self, target_agent: ComputerUseAgent) -> None:
+                        self._ag = target_agent
+                        self.n = 0
+                        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+                    async def _create(self, **kwargs: Any) -> Any:
+                        self.n += 1
+                        txt_all = json.dumps(kwargs["messages"], ensure_ascii=False)
+                        preempt_prompts.append(txt_all)
+                        # Steps 1..3 build up no_progress_streak == 2 (threshold=3 -> threshold-1!)
+                        if self.n in (1, 2):
+                            tc = SimpleNamespace(id=f"p_{self.n}", function=SimpleNamespace(name="run_shell", arguments=json.dumps({"command": "echo dup"})))
+                            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="dup", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=20, completion_tokens=5))
+                        if self.n == 3:
+                            # Inject steering while LLM is thinking on step 3!
+                            self._ag.inject_steering("改加一条总结")
+                            tc = SimpleNamespace(id="p_stale", function=SimpleNamespace(name="run_shell", arguments=json.dumps({"command": "echo stale_should_not_run"})))
+                            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="stale", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=20, completion_tokens=5))
+                        tc = SimpleNamespace(id="p_fin", function=SimpleNamespace(name="finish", arguments=json.dumps({"summary": "已按改加一条总结完成"})))
+                        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="done", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=20, completion_tokens=5))
+
+                agent_pre = ComputerUseAgent(
+                    driver,
+                    HarnessLLMClient(cfg.deepseek, client=SimpleNamespace(), event_bus=bus),
+                    mw,
+                    gateway=gw,
+                    event_bus=bus,
+                    deliverables_root=td_path / "deliverables",
+                    logs_root=td_path / "logs",
+                    no_progress_pause_threshold=3,
+                )
+                agent_pre.llm = HarnessLLMClient(cfg.deepseek, client=_PreemptSteeringLLM(agent_pre), event_bus=bus)
+                res_pre = await asyncio.wait_for(agent_pre.run("测试思考期插话抢占", owner_id="ou_v2"), timeout=5.0)
+                assert res_pre.ok and res_pre.status == "finished"
+                assert stale_execs["n"] == 0, f"Stale LLM tool MUST execute 0 times after mid-LLM steering, got {stale_execs}"
+                assert not saw_paused_event["hit"], "Agent MUST NOT enter paused_no_progress when steering is queued!"
+                assert res_pre.steering_count == 1 and "改加一条总结" in preempt_prompts[-1]
+            finally:
+                unsub_watch()
         finally:
             driver.execute_tool = orig_exec  # type: ignore[method-assign]
 

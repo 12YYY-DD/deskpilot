@@ -263,6 +263,7 @@ class ComputerUseAgent:
         self._pause_requested = False
         self._gate_decision = "steering"
         self._gate_event.set()
+        self._emit_agent_step(last_result_brief=f"📝 已收到实时纠偏，即将转向：{clean[:120]}")
         return "steered"
 
     def _emit_agent_step(self, **updates: Any) -> None:
@@ -273,6 +274,10 @@ class ComputerUseAgent:
             self.event_bus.emit("agent_step", **self._runtime_state)
 
     async def _wait_for_gate(self, wait_state: str) -> str:
+        if self._cancel_requested:
+            return "stop"
+        if wait_state != "waiting_step" and not self._steering_queue.empty():
+            return "steering"
         self._gate_event.clear()
         self._gate_decision = ""
         self._emit_agent_step(state=wait_state)
@@ -614,6 +619,11 @@ class ComputerUseAgent:
                     final_summary = "主人已停止当前任务。"
                     break
 
+                # Preempt stale LLM tool call if owner injected a Live Steering message while LLM was thinking!
+                if not self._steering_queue.empty():
+                    no_progress_streak = 0
+                    continue
+
                 if not llm_resp.tool_calls:
                     no_progress_streak += 1
                     stagnant_steps += 1
@@ -662,6 +672,9 @@ class ComputerUseAgent:
                         )
                     )
                     if no_progress_streak >= self.no_progress_pause_threshold:
+                        if not self._steering_queue.empty():
+                            no_progress_streak = 0
+                            continue
                         await self._notify_pause(
                             owner_id,
                             f"⏸️ 连续 {no_progress_streak} 步无进展已自动暂停，请发提示纠偏或点击「继续 / 单步放行 / 停止任务」。",
@@ -891,6 +904,9 @@ class ComputerUseAgent:
 
                 # 6. Progress-driven auto-pause (after reaching threshold, pause instead of killing!)
                 if no_progress_streak >= self.no_progress_pause_threshold:
+                    if not self._steering_queue.empty():
+                        no_progress_streak = 0
+                        continue
                     await self._notify_pause(
                         owner_id,
                         (
