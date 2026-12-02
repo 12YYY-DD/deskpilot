@@ -275,3 +275,28 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     border-bottom-right-radius: 14px;
     border-top: 1px solid rgba(15, 23, 42, 16);
 }
+
+/* System Tray & Context Menu (Light Card Theme, immune to Windows dark-mode palette bleed) */
+QMenu {
+    background-color: #FFFFFF;
+    color: #0F172A;
+    border: 1px solid rgba(15, 23, 42, 36);
+    border-radius: 10px;
+    padding: 5px;
+}
+QMenu::item {
+    background-color: transparent;
+    color: #0F172A;
+    padding: 7px 22px 7px 14px;
+    border-radius: 6px;
+    font-size: 13px;
+}
+QMenu::item:selected {
+    background-color: #EFF6FF;
+    color: #1D4ED8;
+}
+QMenu::separator {
+    height: 1px;
+    background: rgba(15, 23, 42, 22);
+    margin: 4px 8px;
+}

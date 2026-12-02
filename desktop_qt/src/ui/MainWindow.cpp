@@ -14,9 +14,11 @@
 #include <QIcon>
 #include <QMenu>
 #include <QMouseEvent>
+#include <QPalette>
 #include <QProcess>
 #include <QSplitter>
 #include <QStyle>
+#include <QStyleFactory>
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -424,6 +426,20 @@ void MainWindow::setupTray() {
     m_trayIcon->setToolTip(QStringLiteral("DeskPilot 桌面控制中心"));
 
     auto* menu = new QMenu(this);
+    if (QStyle* fusion = QStyleFactory::create(QStringLiteral("Fusion"))) {
+        fusion->setParent(menu);
+        menu->setStyle(fusion);
+    }
+    QPalette pal = menu->palette();
+    pal.setColor(QPalette::Window, QColor(QStringLiteral("#FFFFFF")));
+    pal.setColor(QPalette::Base, QColor(QStringLiteral("#FFFFFF")));
+    pal.setColor(QPalette::WindowText, QColor(QStringLiteral("#0F172A")));
+    pal.setColor(QPalette::Text, QColor(QStringLiteral("#0F172A")));
+    pal.setColor(QPalette::ButtonText, QColor(QStringLiteral("#0F172A")));
+    pal.setColor(QPalette::Highlight, QColor(QStringLiteral("#EFF6FF")));
+    pal.setColor(QPalette::HighlightedText, QColor(QStringLiteral("#1D4ED8")));
+    menu->setPalette(pal);
+
     auto* actOpen = menu->addAction(QStringLiteral("打开 DeskPilot"));
     auto* actReset = menu->addAction(QStringLiteral("复位真人接管"));
     menu->addSeparator();
