@@ -124,33 +124,69 @@ def _start_parent_pid_watchdog(
     return t
 
 
+def _is_deskpilot_daemon_cmdline(cmdline_list: list[str] | None) -> bool:
+    if not cmdline_list:
+        return False
+    low = " ".join(cmdline_list).lower()
+    if "--check" in low:
+        return False
+    if "deskpilot.main" not in low:
+        return False
+    return ("--ipc-port" in low) or ("-m deskpilot.main" in low)
+
+
+def _terminate_orphan_process(proc: psutil.Process) -> None:
+    try:
+        logger.warning(
+            "[DaemonPidfile] Terminating stale orphan DeskPilot daemon pid=%d",
+            proc.pid,
+        )
+        proc.terminate()
+        try:
+            proc.wait(timeout=1.5)
+        except psutil.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=1.0)
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+        pass
+
+
 def _acquire_daemon_pidfile(logs_dir: Path) -> Path:
-    """Single-instance orphan cleanup for IPC daemon mode using logs/daemon.pid + strict psutil cmdline check."""
+    """Single-instance orphan cleanup for daemon mode: cleans both --ipc-port and bare -m deskpilot.main processes."""
     logs_dir.mkdir(parents=True, exist_ok=True)
     pid_path = logs_dir / "daemon.pid"
     cur_pid = os.getpid()
+    seen_pids: set[int] = {cur_pid}
+
     if pid_path.is_file():
         try:
             old_pid = int(pid_path.read_text(encoding="utf-8").strip())
         except Exception:
             old_pid = 0
-        if old_pid > 0 and old_pid != cur_pid:
+        if old_pid > 0 and old_pid not in seen_pids:
+            seen_pids.add(old_pid)
             try:
                 proc = psutil.Process(old_pid)
-                cmdline = " ".join(proc.cmdline()).lower()
-                if "deskpilot.main" in cmdline and "--ipc-port" in cmdline:
-                    logger.warning(
-                        "[DaemonPidfile] Terminating stale orphan DeskPilot IPC daemon pid=%d",
-                        old_pid,
-                    )
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=1.5)
-                    except psutil.TimeoutExpired:
-                        proc.kill()
-                        proc.wait(timeout=1.0)
+                if _is_deskpilot_daemon_cmdline(proc.cmdline()):
+                    _terminate_orphan_process(proc)
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
                 pass
+
+    # Also scan for any stray bare `python.exe ... -m deskpilot.main` or `--ipc-port` daemon instances
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            pid = int(proc.info.get("pid") or 0)
+            if pid <= 0 or pid in seen_pids:
+                continue
+            pname = (proc.info.get("name") or "").lower()
+            if "python" not in pname:
+                continue
+            if _is_deskpilot_daemon_cmdline(proc.info.get("cmdline")):
+                seen_pids.add(pid)
+                _terminate_orphan_process(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+            continue
+
     try:
         pid_path.write_text(str(cur_pid), encoding="utf-8")
     except OSError as exc:

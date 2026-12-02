@@ -9,12 +9,26 @@ param(
 
     [string]$TaskName = "DeskPilot-Agent",
 
+    [ValidateSet("DesktopClient", "HeadlessDaemon")]
+    [string]$Mode = "DesktopClient",
+
+    [string]$DesktopExe = "",
+
+    [switch]$StartMinimized,
+
     [string]$PythonExe = "E:\Anaconda\Anaconda3\envs\deskpilot\python.exe"
 )
 
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($DesktopExe)) {
+    $DesktopExe = Join-Path $RepoRoot "dist_qt\DeskPilot.exe"
+}
+$UseStartMinimized = $true
+if ($PSBoundParameters.ContainsKey("StartMinimized")) {
+    $UseStartMinimized = [bool]$StartMinimized
+}
 $CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 
 function Escape-XmlText {
@@ -27,13 +41,16 @@ function New-DeskPilotTaskXml {
     param(
         [string]$UserId,
         [string]$CommandPath,
+        [string]$Arguments,
         [string]$WorkDir
     )
 
     $escUser = Escape-XmlText $UserId
     $escCmd  = Escape-XmlText $CommandPath
+    $escArgs = Escape-XmlText $Arguments
     $escDir  = Escape-XmlText $WorkDir
     $created = (Get-Date).ToString("yyyy-MM-ddTHH:mm:ss")
+    $argsNode = if ([string]::IsNullOrWhiteSpace($escArgs)) { "" } else { "`n      <Arguments>$escArgs</Arguments>" }
 
     return @"
 <?xml version="1.0" encoding="UTF-16"?>
@@ -82,8 +99,7 @@ function New-DeskPilotTaskXml {
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>$escCmd</Command>
-      <Arguments>-X utf8 -B -s -E -m deskpilot.main</Arguments>
+      <Command>$escCmd</Command>$argsNode
       <WorkingDirectory>$escDir</WorkingDirectory>
     </Exec>
   </Actions>
@@ -97,7 +113,15 @@ function Test-IsAdministrator {
     return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-$TaskXml = New-DeskPilotTaskXml -UserId $CurrentUser -CommandPath $PythonExe -WorkDir $RepoRoot
+if ($Mode -eq "HeadlessDaemon") {
+    $ExecCommand = $PythonExe
+    $ExecArgs = "-X utf8 -B -s -E -m deskpilot.main"
+} else {
+    $ExecCommand = $DesktopExe
+    $ExecArgs = if ($UseStartMinimized) { "--start-minimized" } else { "" }
+}
+
+$TaskXml = New-DeskPilotTaskXml -UserId $CurrentUser -CommandPath $ExecCommand -Arguments $ExecArgs -WorkDir $RepoRoot
 
 if ($Action -eq "DryRun") {
     # Validate XML structure using .NET XML parser
@@ -145,8 +169,8 @@ if ($Action -eq "Install") {
         Write-Error "Installing HighestAvailable task '$TaskName' requires an elevated Administrator PowerShell prompt."
         exit 1
     }
-    if (-not (Test-Path $PythonExe)) {
-        Write-Error "Python executable not found: $PythonExe"
+    if (-not (Test-Path $ExecCommand)) {
+        Write-Error "Executable not found for Mode='$Mode': $ExecCommand"
         exit 1
     }
     $TempXml = Join-Path $env:TEMP ("DeskPilot_Task_" + [Guid]::NewGuid().ToString("N") + ".xml")
