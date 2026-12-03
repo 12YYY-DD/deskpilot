@@ -6,13 +6,18 @@ Zero per-app state machines: exposes raw eyes, hands, shell, and app launch/focu
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import io
 import logging
+import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
 import psutil
+from PIL import Image
 
 from deskpilot.core_bridge import DeskCore, UIElement, WindowEntry
 from deskpilot.devices.app_catalog import AppCatalog, launch_target_nonblocking
@@ -35,10 +40,134 @@ _CURSOR_NAV_KEYS: frozenset[str] = frozenset(
     {"end", "home", "up", "down", "left", "right", "tab", "pageup", "pagedown", "ctrl+end", "ctrl+home"}
 )
 _LOW_MAD_CURSOR_HINT = "（注：放光标或光标移动类操作全屏像素变化天然极小，若已定位请直接调用 keyboard_input 输入）"
+_SENSITIVE_ENV_TOKENS: tuple[str, ...] = (
+    "API_KEY",
+    "APP_SECRET",
+    "SECRET",
+    "TOKEN",
+    "DEEPSEEK",
+    "OPENAI",
+    "FEISHU",
+    "LARK",
+)
+_SELF_CONTROL_CENTER_TITLE = "deskpilot 桌面控制中心"
+_EXPLICIT_SELF_HINTS: frozenset[str] = frozenset(
+    {"deskpilot", "控制中心", "deskpilot 桌面控制中心", "deskpilot控制中心"}
+)
+
+
+def build_sanitized_child_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of environment variables with all credential/secret keys stripped."""
+    src = os.environ if base_env is None else base_env
+    return {
+        k: v
+        for k, v in src.items()
+        if not any(tok in k.upper() for tok in _SENSITIVE_ENV_TOKENS)
+    }
+
+
+DESKCORE_MAGIC_EXTRA_INFO = 0x41475901
+_KEYEVENTF_EXTENDEDKEY = 0x0001
+_KEYEVENTF_KEYUP = 0x0002
+_EXTENDED_VKS: frozenset[int] = frozenset({0xA3, 0xA5, 0x5B, 0x5C})  # RCtrl, RAlt, LWin, RWin
+
+
+def release_stuck_modifiers(*, user32: Any | None = None) -> int:
+    """Release ONLY currently pressed modifier/mouse keys with DeskCore magic tag (0x41475901).
+
+    Prevents self-triggering deskcore.dll's physical takeover_hook and emits zero events when clean.
+    Returns the number of UP input events dispatched.
+    """
+    if user32 is None and sys.platform != "win32":
+        return 0
+    try:
+        from ctypes import wintypes
+
+        u32 = user32 if user32 is not None else ctypes.windll.user32
+        INPUT_MOUSE = 0
+        INPUT_KEYBOARD = 1
+        MOUSEEVENTF_LEFTUP = 0x0004
+        MOUSEEVENTF_RIGHTUP = 0x0010
+        MOUSEEVENTF_MIDDLEUP = 0x0040
+
+        ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+        class _MOUSEINPUT(ctypes.Structure):
+            _fields_ = [
+                ("dx", wintypes.LONG),
+                ("dy", wintypes.LONG),
+                ("mouseData", wintypes.DWORD),
+                ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", ULONG_PTR),
+            ]
+
+        class _KEYBDINPUT(ctypes.Structure):
+            _fields_ = [
+                ("wVk", wintypes.WORD),
+                ("wScan", wintypes.WORD),
+                ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", ULONG_PTR),
+            ]
+
+        class _HARDWAREINPUT(ctypes.Structure):
+            _fields_ = [
+                ("uMsg", wintypes.DWORD),
+                ("wParamL", wintypes.WORD),
+                ("wParamH", wintypes.WORD),
+            ]
+
+        class _INPUTUNION(ctypes.Union):
+            _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT), ("hi", _HARDWAREINPUT)]
+
+        class _INPUT(ctypes.Structure):
+            _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
+
+        mod_vks = (
+            0x11, 0xA2, 0xA3,  # Ctrl / LCtrl / RCtrl
+            0x12, 0xA4, 0xA5,  # Alt / LAlt / RAlt
+            0x10, 0xA0, 0xA1,  # Shift / LShift / RShift
+            0x5B, 0x5C,        # LWin / RWin
+        )
+        mouse_specs = (
+            (0x01, MOUSEEVENTF_LEFTUP),    # VK_LBUTTON
+            (0x02, MOUSEEVENTF_RIGHTUP),   # VK_RBUTTON
+            (0x04, MOUSEEVENTF_MIDDLEUP),  # VK_MBUTTON
+        )
+
+        pressed_vks = [vk for vk in mod_vks if (int(u32.GetAsyncKeyState(vk)) & 0x8000) != 0]
+        pressed_mouse = [mflag for mvk, mflag in mouse_specs if (int(u32.GetAsyncKeyState(mvk)) & 0x8000) != 0]
+
+        total = len(pressed_vks) + len(pressed_mouse)
+        if total == 0:
+            return 0
+
+        arr = (_INPUT * total)()
+        idx = 0
+        for vk in pressed_vks:
+            arr[idx].type = INPUT_KEYBOARD
+            arr[idx].u.ki.wVk = vk
+            arr[idx].u.ki.dwFlags = (
+                (_KEYEVENTF_KEYUP | _KEYEVENTF_EXTENDEDKEY) if vk in _EXTENDED_VKS else _KEYEVENTF_KEYUP
+            )
+            arr[idx].u.ki.dwExtraInfo = DESKCORE_MAGIC_EXTRA_INFO
+            idx += 1
+        for mflag in pressed_mouse:
+            arr[idx].type = INPUT_MOUSE
+            arr[idx].u.mi.dwFlags = mflag
+            arr[idx].u.mi.dwExtraInfo = DESKCORE_MAGIC_EXTRA_INFO
+            idx += 1
+
+        u32.SendInput(total, ctypes.byref(arr), ctypes.sizeof(_INPUT))
+        return total
+    except Exception as exc:
+        logger.debug("[WindowsDesktopDriver] release_stuck_modifiers ignored error: %s", exc)
+        return 0
 
 
 def run_powershell_utf8(command: str, timeout_s: float = 15.0) -> tuple[int, str, str]:
-    """Run non-interactive PowerShell 5.1 command with forced UTF-8 encoding and CREATE_NO_WINDOW."""
+    """Run non-interactive PowerShell 5.1 command with forced UTF-8 encoding, CREATE_NO_WINDOW & sanitized env."""
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     wrapped = (
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
@@ -53,6 +182,7 @@ def run_powershell_utf8(command: str, timeout_s: float = 15.0) -> tuple[int, str
         errors="replace",
         timeout=timeout_s,
         creationflags=flags,
+        env=build_sanitized_child_env(),
     )
     return int(proc.returncode), (proc.stdout or "").strip(), (proc.stderr or "").strip()
 
@@ -308,19 +438,55 @@ class WindowsDesktopDriver(DeviceDriver):
                     },
                 },
             },
+            {
+                "type": "function",
+                "function": {
+                    "name": "crop_zoom",
+                    "description": (
+                        "局部无损放大镜：按 0..1000 归一化框选 (x1, y1, x2, y2) 从当前最新画面裁剪并高清放大，"
+                        "用于看清极小文字、图标、按钮或 1 像素光标位置。"
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "x1": {"type": "number", "description": "左上角 X (0..1000)"},
+                            "y1": {"type": "number", "description": "左上角 Y (0..1000)"},
+                            "x2": {"type": "number", "description": "右下角 X (0..1000)"},
+                            "y2": {"type": "number", "description": "右下角 Y (0..1000)"},
+                        },
+                        "required": ["x1", "y1", "x2", "y2"],
+                    },
+                },
+            },
         ]
 
     def find_window_strict(self, windows: Sequence[WindowEntry], target_hint: str) -> WindowEntry | None:
-        """Strictly match a visible/minimized window by process alias or title keyword."""
+        """Strictly match a visible/minimized window by process alias or title keyword.
+
+        Automatically excludes DeskPilot's own control center window unless explicitly requested.
+        """
         hint = (target_hint or "").strip()
         if not hint:
             return None
+        hint_low = hint.lower()
+        explicitly_self = hint_low in _EXPLICIT_SELF_HINTS
+
+        pool = [
+            w
+            for w in windows
+            if explicitly_self or (_SELF_CONTROL_CENTER_TITLE not in (w.title or "").lower())
+        ]
+        if not pool:
+            return None
+
         keywords = self.catalog.resolve_keywords(hint)
         proc_names = self.catalog.resolve_process_names(hint)
+        if not explicitly_self:
+            proc_names = tuple(pn for pn in proc_names if pn != "deskpilot.exe")
 
         # Priority 1: Process name match
         if proc_names:
-            proc_hits = [w for w in windows if _proc_name_lower(w.pid) in proc_names]
+            proc_hits = [w for w in pool if _proc_name_lower(w.pid) in proc_names]
             if proc_hits:
                 return max(
                     proc_hits,
@@ -331,11 +497,12 @@ class WindowsDesktopDriver(DeviceDriver):
                 )
 
         # Priority 2: Title keyword match
-        title_hits = [w for w in windows if any(kw in (w.title or "").lower() for kw in keywords)]
+        title_hits = [w for w in pool if any(kw in (w.title or "").lower() for kw in keywords)]
         if title_hits:
             return max(
                 title_hits,
                 key=lambda w: (
+                    1 if (explicitly_self and _SELF_CONTROL_CENTER_TITLE in (w.title or "").lower()) else 0,
                     0 if w.minimized else 1,
                     max(0, w.rect[2] - w.rect[0]) * max(0, w.rect[3] - w.rect[1]),
                 ),
@@ -765,6 +932,60 @@ class WindowsDesktopDriver(DeviceDriver):
                 },
                 observation=frame,
                 deliverables=[str(out_path)],
+            )
+
+        if name == "crop_zoom":
+            prev = await self._ensure_frame()
+            if not prev.jpeg_bytes:
+                return ToolExecResult(ok=False, summary="crop_zoom 失败：当前无可用画面。")
+            try:
+                nx1 = max(0.0, min(1000.0, float(args["x1"])))
+                ny1 = max(0.0, min(1000.0, float(args["y1"])))
+                nx2 = max(0.0, min(1000.0, float(args["x2"])))
+                ny2 = max(0.0, min(1000.0, float(args["y2"])))
+                if nx2 < nx1:
+                    nx1, nx2 = nx2, nx1
+                if ny2 < ny1:
+                    ny1, ny2 = ny2, ny1
+                if (nx2 - nx1) < 5 or (ny2 - ny1) < 5:
+                    return ToolExecResult(ok=False, summary="crop_zoom 失败：框选区域过小（宽高至少需 >= 5）。")
+
+                def _do_crop(raw_jpg: bytes) -> tuple[bytes, int, int]:
+                    with Image.open(io.BytesIO(raw_jpg)) as im:
+                        rgb = im.convert("RGB")
+                        iw, ih = rgb.size
+                        cx1 = max(0, min(iw - 1, int(round((nx1 / 1000.0) * iw))))
+                        cy1 = max(0, min(ih - 1, int(round((ny1 / 1000.0) * ih))))
+                        cx2 = max(cx1 + 1, min(iw, int(round((nx2 / 1000.0) * iw))))
+                        cy2 = max(cy1 + 1, min(ih, int(round((ny2 / 1000.0) * ih))))
+                        cropped = rgb.crop((cx1, cy1, cx2, cy2))
+                        cw, ch = cropped.size
+                        longest = max(cw, ch)
+                        if longest < 960:
+                            scale = min(2.0, 1280.0 / float(max(1, longest)))
+                            cropped = cropped.resize(
+                                (max(1, int(round(cw * scale))), max(1, int(round(ch * scale)))),
+                                Image.Resampling.LANCZOS,
+                            )
+                        buf = io.BytesIO()
+                        cropped.save(buf, format="JPEG", quality=90, optimize=True)
+                        return buf.getvalue(), cropped.size[0], cropped.size[1]
+
+                crop_bytes, out_w, out_h = await asyncio.to_thread(_do_crop, prev.jpeg_bytes)
+            except Exception as exc:
+                return ToolExecResult(ok=False, summary=f"crop_zoom 裁剪异常：{exc}")
+
+            return ToolExecResult(
+                ok=True,
+                summary=(
+                    f"已高清裁剪放大区域 ({nx1:.0f},{ny1:.0f})->({nx2:.0f},{ny2:.0f}) "
+                    f"输出 {out_w}x{out_h} 局部放大图，请结合放大图精确决策。"
+                ),
+                data={
+                    "crop_jpeg_bytes": crop_bytes,
+                    "box_norm": [nx1, ny1, nx2, ny2],
+                    "crop_size": [out_w, out_h],
+                },
             )
 
         return ToolExecResult(ok=False, summary=f"未知设备工具：{name}")

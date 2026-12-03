@@ -17,6 +17,7 @@ flowchart LR
     S0 --> V20A["v2.0-alpha (Phase 8A)<br/>推倒规则机 (-1.16万行)<br/>DeviceDriver + 通用 Harness"]
     V20A --> V20A2["v2.0-alpha (Phase 8A.2)<br/>进展驱动状态机 + 真多轮工具<br/>Qt6 思考与单步放行面板"]
     V20A2 --> V20A3["v2.0.0-alpha (Phase 8A.3 终验)<br/>三档权限 + MSIX秒开 + local_mad<br/>Notion中途改单 26步闭环 PASS"]
+    V20A3 --> V201["v2.0.1-cua-turbo (Phase 8A.4)<br/>仿 OpenAI CUA: 0.05s秒断LLM<br/>多动作批处理 + crop_zoom + 防卡键"]
 ```
 
 ---
@@ -221,8 +222,28 @@ flowchart LR
 
 ---
 
+## Round 10 | `v2.0.1-cua-turbo`（Phase 8A.4）：借鉴 OpenAI CUA (`openai-cua-sample-app`) 五项核心机制升级
+
+- **时间**：2026-12-03 14:15 至 14:38
+- **Git 里程碑**：基线 `v2.0.0-alpha`（`7f1a2f7`，已合入 `main` 并推送 GitHub）；特性分支 `feat/v2-cua-turbo` 提交 `6626561` + 精修 `921b424`（准备 `--no-ff` 合并 `main` 并发布 Tag `v2.0.1-cua-turbo`）
+- **核心技术栈**：
+  - 并发竞态中断 `await_active` (`asyncio.wait(..., FIRST_COMPLETED)`)、单回合多工具批处理（`MAX_TOOL_CALLS_PER_TURN = 5` + 严格 1:1 `tool_call_id` 占位配对）、纯 CPU Pillow 局部无损放大镜 `crop_zoom`、带魔数签名 `0x41475901` 与 `GetAsyncKeyState` 过滤的 `release_stuck_modifiers()`、`build_sanitized_child_env()` 子进程凭据隔离、`find_window_strict()` 自身窗口防撞名过滤。
+- **本轮针对的真实痛点（来自实验 #5 观察与源码对标 OpenAI `openai-cua-sample-app/python-app/app`）**：
+  1. **思考期中断延迟高**：`deepseek-v4-pro` 单次推理可达 10–30 秒，此前点「停止」或发 Live Steering 必须等当前 HTTP 请求返回才生效；
+  2. **单回合只能执行 1 个动作**：放光标 + `Ctrl+End` + 写入被迫拆成 3–4 轮 API 往返；
+  3. **小字与细光标模糊**：1280px 缩放全屏图缺少局部原分辨率放大能力；
+  4. **纵深安全与窗名撞车**：强停时潜在卡键风险、子进程继承敏感环境变量、以及实验 #5 Step 24 中 Notion 页面标题含 `DeskPilot` 导致 `save_screenshot(scope="window")` 误截了自身 Qt 控制中心；
+  5. **首稿审计额外捕获 1 项物理钩子陷阱**：初版 `release_stuck_modifiers()` 未给 `SendInput` 写入 `DESKCORE_MAGIC_EXTRA_INFO (0x41475901)` 且无条件派发 `LWin` 抬键，会导致 `deskcore.dll` 的 `takeover_hook` 在每次任务结束时自触发真人接管锁。
+- **架构决策与解决方案**：
+  1. **`await_active` 0.05 秒飞行中秒断 LLM (`6626561`)**：`request_stop()` 与 `inject_steering()` 置位 `_interrupt_event`，立即取消在途 LLM 协程，实测 5 秒阻塞调用在 `< 0.5s` 内秒断停止或立刻转向；
+  2. **单回合多动作批处理 + 第 13 项原子工具 `crop_zoom` (`6626561`)**：单回合支持最多 5 条连续动作，中途被停止/纠偏/拦截自动为未执行 `tc.id` 补齐占位 `role="tool"` 保持协议 100% 合法；`crop_zoom(x1,y1,x2,y2)` 原分辨率裁剪放大后自动附带下轮观察；
+  3. **带魔数签名按需放键 + 子进程环境隔离 + 防撞自身窗 (`6626561` + `921b424`)**：`release_stuck_modifiers()` 仅对 `(GetAsyncKeyState(vk) & 0x8000) != 0` 的按下键派发带 `0x41475901` 魔数与 `KEYEVENTF_EXTENDEDKEY` 的抬起事件（无卡键发 0 事件，永不自触发接管锁）；`run_powershell_utf8()` 剥离全部敏感环境变量；`find_window_strict()` 非显式点名时自动排除 `"DeskPilot 桌面控制中心"`。
+- **量化成果**：
+  - 全量 26 项门禁（`--check` + 5 套测试）全部 PASS，13 项设备原子工具完备，0 密钥/构建产物入库，后端严格维持 **`0 MB`** GPU 显存，无缝衔接 **Phase 8B（自我体系与经验库反思）**。
+
+---
+
 ## 下一阶段预告（详见 [`plan/v2_expert_system_plan.md`](plan/v2_expert_system_plan.md)）
 
-- **Phase 8A.4（借鉴 OpenAI `openai-cua-sample-app` 架构升级）**：引入 `await_active` 飞行中 0.05 秒瞬时打断 LLM（停止/中途插话零等待）、单回合多动作批处理 / 受控持久化 Python 会话与局部放大镜 `crop_zoom`、异常退出自动释放卡键 (`release_stuck_modifiers`)、子进程环境变量密钥剥离，以及 `save_screenshot` 默认避开误截 DeskPilot 自身窗口。
-- **Phase 8B（自我体系）**：上线程序性经验库（`memory/skills/*.md` 反思复用）与全脱敏轨迹 / DPO 纠偏对录制器（`outputs/trajectories/`）。
+- **Phase 8B（自我体系与经验库反思，立即启动）**：上线 `deskpilot/self_system/skill_memory.py`（`memory/skills/*.md` 场景自动召回 + 纠偏/破局后自动反思沉淀）、`deskpilot/self_system/trajectory_recorder.py`（`outputs/trajectories/` 全脱敏 SFT 黄金轨迹 + Live Steering DPO 偏好对录制 + 硬隐私闸门），以及 Qt6 客户端「经验库 / 轨迹采集」显式开关与只读遥测展示。
 - **Phase 9（数据飞轮与多设备扩展）**：基于个人真实操作轨迹蒸馏微调本地开源 7B 视觉小模型（按需加载 + 一键释放显存），并复用 `DeviceDriver` 抽象向 Android ADB / 浏览器 CDP 扩展。
