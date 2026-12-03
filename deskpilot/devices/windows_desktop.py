@@ -66,16 +66,26 @@ def build_sanitized_child_env(base_env: dict[str, str] | None = None) -> dict[st
     }
 
 
-def release_stuck_modifiers() -> None:
-    """Send KEYEVENTF_KEYUP for all modifier keys & mouse UP events to prevent stuck keys on abort/exit."""
-    if sys.platform != "win32":
-        return
+DESKCORE_MAGIC_EXTRA_INFO = 0x41475901
+_KEYEVENTF_EXTENDEDKEY = 0x0001
+_KEYEVENTF_KEYUP = 0x0002
+_EXTENDED_VKS: frozenset[int] = frozenset({0xA3, 0xA5, 0x5B, 0x5C})  # RCtrl, RAlt, LWin, RWin
+
+
+def release_stuck_modifiers(*, user32: Any | None = None) -> int:
+    """Release ONLY currently pressed modifier/mouse keys with DeskCore magic tag (0x41475901).
+
+    Prevents self-triggering deskcore.dll's physical takeover_hook and emits zero events when clean.
+    Returns the number of UP input events dispatched.
+    """
+    if user32 is None and sys.platform != "win32":
+        return 0
     try:
         from ctypes import wintypes
 
+        u32 = user32 if user32 is not None else ctypes.windll.user32
         INPUT_MOUSE = 0
         INPUT_KEYBOARD = 1
-        KEYEVENTF_KEYUP = 0x0002
         MOUSEEVENTF_LEFTUP = 0x0004
         MOUSEEVENTF_RIGHTUP = 0x0010
         MOUSEEVENTF_MIDDLEUP = 0x0040
@@ -120,23 +130,40 @@ def release_stuck_modifiers() -> None:
             0x10, 0xA0, 0xA1,  # Shift / LShift / RShift
             0x5B, 0x5C,        # LWin / RWin
         )
-        mouse_ups = (MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_MIDDLEUP)
+        mouse_specs = (
+            (0x01, MOUSEEVENTF_LEFTUP),    # VK_LBUTTON
+            (0x02, MOUSEEVENTF_RIGHTUP),   # VK_RBUTTON
+            (0x04, MOUSEEVENTF_MIDDLEUP),  # VK_MBUTTON
+        )
 
-        arr = (_INPUT * (len(mod_vks) + len(mouse_ups)))()
+        pressed_vks = [vk for vk in mod_vks if (int(u32.GetAsyncKeyState(vk)) & 0x8000) != 0]
+        pressed_mouse = [mflag for mvk, mflag in mouse_specs if (int(u32.GetAsyncKeyState(mvk)) & 0x8000) != 0]
+
+        total = len(pressed_vks) + len(pressed_mouse)
+        if total == 0:
+            return 0
+
+        arr = (_INPUT * total)()
         idx = 0
-        for vk in mod_vks:
+        for vk in pressed_vks:
             arr[idx].type = INPUT_KEYBOARD
             arr[idx].u.ki.wVk = vk
-            arr[idx].u.ki.dwFlags = KEYEVENTF_KEYUP
+            arr[idx].u.ki.dwFlags = (
+                (_KEYEVENTF_KEYUP | _KEYEVENTF_EXTENDEDKEY) if vk in _EXTENDED_VKS else _KEYEVENTF_KEYUP
+            )
+            arr[idx].u.ki.dwExtraInfo = DESKCORE_MAGIC_EXTRA_INFO
             idx += 1
-        for mflag in mouse_ups:
+        for mflag in pressed_mouse:
             arr[idx].type = INPUT_MOUSE
             arr[idx].u.mi.dwFlags = mflag
+            arr[idx].u.mi.dwExtraInfo = DESKCORE_MAGIC_EXTRA_INFO
             idx += 1
 
-        ctypes.windll.user32.SendInput(len(arr), ctypes.byref(arr), ctypes.sizeof(_INPUT))
+        u32.SendInput(total, ctypes.byref(arr), ctypes.sizeof(_INPUT))
+        return total
     except Exception as exc:
         logger.debug("[WindowsDesktopDriver] release_stuck_modifiers ignored error: %s", exc)
+        return 0
 
 
 def run_powershell_utf8(command: str, timeout_s: float = 15.0) -> tuple[int, str, str]:

@@ -44,7 +44,12 @@ from deskpilot.config import (
 from deskpilot.core_bridge import CaptureResult, TakeoverState, UIASnapshot, UIElement, WindowEntry
 from deskpilot.devices.app_catalog import AppCatalog, AppEntry
 from deskpilot.devices.base import ObservationFrame, ToolExecResult, compute_frame_mad, compute_roi_mad, norm_to_pixel
-from deskpilot.devices.windows_desktop import WindowsDesktopDriver, run_powershell_utf8
+from deskpilot.devices.windows_desktop import (
+    DESKCORE_MAGIC_EXTRA_INFO,
+    WindowsDesktopDriver,
+    release_stuck_modifiers,
+    run_powershell_utf8,
+)
 from deskpilot.gateway_feishu import FeishuGateway
 from deskpilot.guardrails import detect_human_handoff_gate
 from deskpilot.harness.agent_loop import ComputerUseAgent
@@ -289,7 +294,37 @@ async def test_gate1_device_driver_and_coordinates() -> None:
     hit_self = driver.find_window_strict(collision_wins, "DeskPilot")
     assert hit_self is not None and hit_self.hwnd == 1, f"Explicit 'DeskPilot' should still match hwnd=1, got {hit_self}"
 
-    print("[Gate 1] DeviceDriver 0..1000, ROI MAD, crop_zoom, child env isolation, self-window guard & 13 tools -> PASS")
+    # Verify release_stuck_modifiers: 0 events when clean; ONLY pressed keys released with DESKCORE_MAGIC_EXTRA_INFO (0x41475901)
+    class _MockUser32:
+        def __init__(self, pressed: set[int]) -> None:
+            self.pressed = pressed
+            self.sent_events: list[tuple[int, int, int, int]] = []  # (type, vk_or_0, flags, extra_info)
+
+        def GetAsyncKeyState(self, vk: int) -> int:
+            return 0x8000 if vk in self.pressed else 0
+
+        def SendInput(self, count: int, ptr: Any, cb_size: int) -> int:
+            arr = ptr._obj
+            for i in range(count):
+                ev = arr[i]
+                if ev.type == 1:
+                    self.sent_events.append((1, int(ev.u.ki.wVk), int(ev.u.ki.dwFlags), int(ev.u.ki.dwExtraInfo)))
+                else:
+                    self.sent_events.append((0, 0, int(ev.u.mi.dwFlags), int(ev.u.mi.dwExtraInfo)))
+            return count
+
+    u32_clean = _MockUser32(set())
+    assert release_stuck_modifiers(user32=u32_clean) == 0 and u32_clean.sent_events == []
+
+    # Simulate RCtrl (0xA3, extended) + LShift (0xA0) + LButton (0x01) stuck
+    u32_stuck = _MockUser32({0xA3, 0xA0, 0x01})
+    assert release_stuck_modifiers(user32=u32_stuck) == 3
+    assert len(u32_stuck.sent_events) == 3
+    assert all(extra == DESKCORE_MAGIC_EXTRA_INFO for _, _, _, extra in u32_stuck.sent_events), f"Missing magic tag: {u32_stuck.sent_events}"
+    rctrl_ev = next(e for e in u32_stuck.sent_events if e[0] == 1 and e[1] == 0xA3)
+    assert rctrl_ev[2] == 0x0003, f"RCtrl MUST set KEYUP|EXTENDEDKEY (0x0003), got {hex(rctrl_ev[2])}"
+
+    print("[Gate 1] DeviceDriver 0..1000, ROI MAD, crop_zoom, child env, magic-tagged modifier release & 13 tools -> PASS")
 
 
 # =============================================================================
