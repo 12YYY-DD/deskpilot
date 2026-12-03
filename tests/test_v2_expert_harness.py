@@ -911,6 +911,368 @@ async def test_gate3_agent_loop_escalation_steering_and_trace() -> None:
             assert [tm["tool_call_id"] for tm in tool_msgs] == ["batch_1", "batch_2"]
             last_user_txt = json.dumps(m2[-1]["content"], ensure_ascii=False)
             assert "crop_zoom" in last_user_txt and last_user_txt.count("image_url") >= 3
+
+            # 3i. Missing deliverable path in `finish`: MUST NOT finish immediately; MUST feed "文件不存在" back to model!
+            missing_path = td_path / "does_not_exist.md"
+            real_path = td_path / "fixed_report.md"
+            miss_seen_msgs: list[list[dict[str, Any]]] = []
+
+            class _MissingDeliverableLLM:
+                def __init__(self) -> None:
+                    self.n = 0
+                    self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+                async def _create(self, **kwargs: Any) -> Any:
+                    self.n += 1
+                    miss_seen_msgs.append(kwargs["messages"])
+                    if self.n == 1:
+                        tc = SimpleNamespace(
+                            id="fin_missing_1",
+                            function=SimpleNamespace(
+                                name="finish",
+                                arguments=json.dumps({"summary": "已导出报告", "deliverable_paths": [str(missing_path)]}),
+                            ),
+                        )
+                        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="直接交差", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=20, completion_tokens=10))
+                    # Turn 2: after receiving "文件不存在" feedback, create the real file and finish!
+                    real_path.write_text("# Real Report\n", encoding="utf-8")
+                    tc2 = SimpleNamespace(
+                        id="fin_real_2",
+                        function=SimpleNamespace(
+                            name="finish",
+                            arguments=json.dumps({"summary": "已补写并导出报告", "deliverable_paths": [str(real_path)]}),
+                        ),
+                    )
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="补写后完成", tool_calls=[tc2]))], usage=SimpleNamespace(prompt_tokens=20, completion_tokens=10))
+
+            agent_miss = ComputerUseAgent(
+                driver,
+                HarnessLLMClient(cfg.deepseek, client=_MissingDeliverableLLM(), event_bus=bus),
+                mw,
+                gateway=gw,
+                event_bus=bus,
+                deliverables_root=td_path / "deliverables",
+                logs_root=td_path / "logs",
+                max_steps=4,
+            )
+            res_miss = await agent_miss.run("导出报告文件", owner_id="ou_v2")
+            assert res_miss.steps_taken == 2, (
+                f"finish with nonexistent file MUST NOT finish on step 1! "
+                f"got status={res_miss.status}, steps={res_miss.steps_taken}, deliverables={res_miss.deliverables}"
+            )
+            assert res_miss.ok and res_miss.status == "finished" and res_miss.deliverables == [real_path]
+            tool_feedback = next(m["content"] for m in miss_seen_msgs[1] if m.get("role") == "tool")
+            assert "文件不存在" in tool_feedback and "does_not_exist.md" in tool_feedback, f"Expected missing-file feedback, got: {tool_feedback}"
+
+            # 3j. No-file task (`deliverable_paths=[]`) MUST remain unaffected and finish in 1 step
+            class _NoFileLLM:
+                def __init__(self) -> None:
+                    self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+                async def _create(self, **kwargs: Any) -> Any:
+                    tc = SimpleNamespace(
+                        id="fin_nofile_1",
+                        function=SimpleNamespace(name="finish", arguments=json.dumps({"summary": "已完成无文件任务", "deliverable_paths": []})),
+                    )
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="done", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=15, completion_tokens=8))
+
+            agent_nofile = ComputerUseAgent(
+                driver,
+                HarnessLLMClient(cfg.deepseek, client=_NoFileLLM(), event_bus=bus),
+                mw,
+                gateway=gw,
+                event_bus=bus,
+                deliverables_root=td_path / "deliverables",
+                logs_root=td_path / "logs",
+            )
+            res_nofile = await agent_nofile.run("查一下当前时间", owner_id="ou_v2")
+            assert res_nofile.ok and res_nofile.status == "finished" and res_nofile.steps_taken == 1 and res_nofile.deliverables == []
+
+            # 3k. Deliverable contract: goal requires file -> finish([]) MUST be rejected; read-only & steering-cancel -> 1 step OK
+            report_3k = td_path / "summary_3k.md"
+            k_seen_msgs: list[list[dict[str, Any]]] = []
+
+            class _RequireDelivLLM:
+                def __init__(self) -> None:
+                    self.n = 0
+                    self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+                async def _create(self, **kwargs: Any) -> Any:
+                    self.n += 1
+                    k_seen_msgs.append(kwargs["messages"])
+                    if self.n == 1:
+                        tc = SimpleNamespace(
+                            id="k_empty_1",
+                            function=SimpleNamespace(name="finish", arguments=json.dumps({"summary": "已总结完毕", "deliverable_paths": []})),
+                        )
+                        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="直接汇报", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=20, completion_tokens=10))
+                    report_3k.write_text("# 3k 总结报告\n一切正常\n", encoding="utf-8")
+                    tc2 = SimpleNamespace(
+                        id="k_real_2",
+                        function=SimpleNamespace(name="finish", arguments=json.dumps({"summary": "已保存并发送总结报告", "deliverable_paths": [str(report_3k)]})),
+                    )
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="补写完成", tool_calls=[tc2]))], usage=SimpleNamespace(prompt_tokens=20, completion_tokens=10))
+
+            agent_3k = ComputerUseAgent(
+                driver,
+                HarnessLLMClient(cfg.deepseek, client=_RequireDelivLLM(), event_bus=bus),
+                mw,
+                gateway=gw,
+                event_bus=bus,
+                deliverables_root=td_path / "deliverables",
+                logs_root=td_path / "logs",
+                max_steps=4,
+            )
+            res_3k = await agent_3k.run("保存一份总结报告 md 文件发我", owner_id="ou_v2")
+            assert res_3k.steps_taken == 2 and res_3k.ok and res_3k.deliverables == [report_3k], (
+                f"3k expected reject on empty deliverable_paths then finish on step 2, got: {res_3k}"
+            )
+            k_tool_fb = next(m["content"] for m in k_seen_msgs[1] if m.get("role") == "tool")
+            assert "deliverable_paths" in k_tool_fb or "产出目录为空" in k_tool_fb, f"3k feedback unexpected: {k_tool_fb}"
+
+            # 3k-readonly: "只读 README.md 查版本号" MUST allow deliverable_paths=[] in 1 step
+            res_3k_ro = await agent_nofile.run("只读 README.md 查版本号", owner_id="ou_v2")
+            assert res_3k_ro.ok and res_3k_ro.steps_taken == 1 and res_3k_ro.deliverables == []
+
+            # 3k-steering-cancel: mid-run steering "不用保存文件了" cancels deliverable requirement
+            class _SteerCancelDelivLLM:
+                def __init__(self, agent_ref: list[ComputerUseAgent]) -> None:
+                    self.n = 0
+                    self.agent_ref = agent_ref
+                    self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+                async def _create(self, **kwargs: Any) -> Any:
+                    self.n += 1
+                    if self.n == 1:
+                        tc = SimpleNamespace(
+                            id="k_steer_1",
+                            function=SimpleNamespace(name="run_shell", arguments=json.dumps({"command": "echo check"})),
+                        )
+                        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="先查信息", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=20, completion_tokens=10))
+                    tc2 = SimpleNamespace(
+                        id="k_steer_fin",
+                        function=SimpleNamespace(name="finish", arguments=json.dumps({"summary": "已口头汇报结论", "deliverable_paths": []})),
+                    )
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="按新要求不保存文件", tool_calls=[tc2]))], usage=SimpleNamespace(prompt_tokens=20, completion_tokens=10))
+
+            steer_agent_holder: list[ComputerUseAgent] = []
+            agent_3k_steer = ComputerUseAgent(
+                driver,
+                HarnessLLMClient(cfg.deepseek, client=_SteerCancelDelivLLM(steer_agent_holder), event_bus=bus),
+                mw,
+                gateway=gw,
+                event_bus=bus,
+                deliverables_root=td_path / "deliverables",
+                logs_root=td_path / "logs",
+                max_steps=4,
+            )
+            steer_agent_holder.append(agent_3k_steer)
+            orig_fake_exec = driver.execute_tool
+
+            async def _exec_inject_cancel_deliv(tool_name: str, args: dict[str, Any]) -> ToolExecResult:
+                r = await orig_fake_exec(tool_name, args)
+                if tool_name == "run_shell" and args.get("command") == "echo check":
+                    agent_3k_steer.inject_steering("不用保存文件了，直接告诉我结论")
+                return r
+
+            driver.execute_tool = _exec_inject_cancel_deliv  # type: ignore[method-assign]
+            try:
+                res_3k_steer = await agent_3k_steer.run("保存一份总结报告 md 文件发我", owner_id="ou_v2")
+                assert res_3k_steer.ok and res_3k_steer.steps_taken == 2 and res_3k_steer.deliverables == [], (
+                    f"3k steering cancel expected 2-step finish with empty deliverables, got: {res_3k_steer}"
+                )
+            finally:
+                driver.execute_tool = orig_fake_exec  # type: ignore[method-assign]
+
+            # 3l. 0-byte empty file AND string deliverable_paths=".../missing.md" MUST both be rejected
+            empty_file_3l = td_path / "empty_3l.md"
+            empty_file_3l.write_bytes(b"")
+            missing_str_3l = td_path / "missing_str_3l.md"
+            real_3l = td_path / "valid_3l.md"
+            l_seen_msgs: list[list[dict[str, Any]]] = []
+
+            class _EmptyAndStrPathLLM:
+                def __init__(self) -> None:
+                    self.n = 0
+                    self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+                async def _create(self, **kwargs: Any) -> Any:
+                    self.n += 1
+                    l_seen_msgs.append(kwargs["messages"])
+                    if self.n == 1:
+                        tc = SimpleNamespace(
+                            id="l_empty_1",
+                            function=SimpleNamespace(name="finish", arguments=json.dumps({"summary": "空文件", "deliverable_paths": [str(empty_file_3l)]})),
+                        )
+                        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="交空文件", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=20, completion_tokens=10))
+                    if self.n == 2:
+                        tc = SimpleNamespace(
+                            id="l_str_2",
+                            function=SimpleNamespace(name="finish", arguments=json.dumps({"summary": "字符串路径", "deliverable_paths": str(missing_str_3l)})),
+                        )
+                        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="传字符串路径", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=20, completion_tokens=10))
+                    real_3l.write_text("# Valid 3l\n", encoding="utf-8")
+                    tc3 = SimpleNamespace(
+                        id="l_ok_3",
+                        function=SimpleNamespace(name="finish", arguments=json.dumps({"summary": "有效非空文件", "deliverable_paths": [str(real_3l)]})),
+                    )
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="交真文件", tool_calls=[tc3]))], usage=SimpleNamespace(prompt_tokens=20, completion_tokens=10))
+
+            agent_3l = ComputerUseAgent(
+                driver,
+                HarnessLLMClient(cfg.deepseek, client=_EmptyAndStrPathLLM(), event_bus=bus),
+                mw,
+                gateway=gw,
+                event_bus=bus,
+                deliverables_root=td_path / "deliverables",
+                logs_root=td_path / "logs",
+                max_steps=5,
+            )
+            res_3l = await agent_3l.run("导出报告", owner_id="ou_v2")
+            assert res_3l.steps_taken == 3 and res_3l.ok and res_3l.deliverables == [real_3l], (
+                f"3l expected 3 steps (reject 0-byte, reject string missing path, then accept valid), got: {res_3l}"
+            )
+            l_fb1 = [m["content"] for m in l_seen_msgs[1] if m.get("role") == "tool"][-1]
+            l_fb2 = [m["content"] for m in l_seen_msgs[2] if m.get("role") == "tool"][-1]
+            assert "空文件" in l_fb1 or "0 字节" in l_fb1, f"3l turn 1 should reject 0-byte file, got: {l_fb1}"
+            assert "文件不存在" in l_fb2 and "missing_str_3l.md" in l_fb2, f"3l turn 2 should reject string missing path, got: {l_fb2}"
+
+            # 3m. Corrupted JSON arguments in finish / keyboard_input MUST NOT execute and must feed error back
+            m_seen_msgs: list[list[dict[str, Any]]] = []
+            m_executed_tools: list[str] = []
+
+            class _BrokenJsonLLM:
+                def __init__(self) -> None:
+                    self.n = 0
+                    self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+                async def _create(self, **kwargs: Any) -> Any:
+                    self.n += 1
+                    m_seen_msgs.append(kwargs["messages"])
+                    if self.n == 1:
+                        tc = SimpleNamespace(id="m_bad_fin", function=SimpleNamespace(name="finish", arguments="{broken_json"))
+                        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="坏JSON完结", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=20, completion_tokens=10))
+                    if self.n == 2:
+                        tc = SimpleNamespace(id="m_bad_kbd", function=SimpleNamespace(name="keyboard_input", arguments='["not_a_dict"]'))
+                        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="非dict参数", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=20, completion_tokens=10))
+                    tc3 = SimpleNamespace(id="m_good_fin", function=SimpleNamespace(name="finish", arguments=json.dumps({"summary": "参数修复后完成"})))
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="正常完成", tool_calls=[tc3]))], usage=SimpleNamespace(prompt_tokens=20, completion_tokens=10))
+
+            orig_fake_exec_m = driver.execute_tool
+
+            async def _exec_track_m(tool_name: str, args: dict[str, Any]) -> ToolExecResult:
+                m_executed_tools.append(tool_name)
+                return await orig_fake_exec_m(tool_name, args)
+
+            driver.execute_tool = _exec_track_m  # type: ignore[method-assign]
+            try:
+                agent_3m = ComputerUseAgent(
+                    driver,
+                    HarnessLLMClient(cfg.deepseek, client=_BrokenJsonLLM(), event_bus=bus),
+                    mw,
+                    gateway=gw,
+                    event_bus=bus,
+                    deliverables_root=td_path / "deliverables",
+                    logs_root=td_path / "logs",
+                    max_steps=5,
+                )
+                res_3m = await agent_3m.run("查一下当前时间", owner_id="ou_v2")
+                assert res_3m.steps_taken == 3 and res_3m.ok, f"3m expected 3 steps, got: {res_3m}"
+                assert "keyboard_input" not in m_executed_tools, f"3m keyboard_input with invalid JSON MUST NOT execute: {m_executed_tools}"
+                m_fb1 = [m["content"] for m in m_seen_msgs[1] if m.get("role") == "tool"][-1]
+                m_fb2 = [m["content"] for m in m_seen_msgs[2] if m.get("role") == "tool"][-1]
+                assert "JSON" in m_fb1 or "参数" in m_fb1, f"3m fb1 unexpected: {m_fb1}"
+                assert "JSON" in m_fb2 or "参数" in m_fb2, f"3m fb2 unexpected: {m_fb2}"
+            finally:
+                driver.execute_tool = orig_fake_exec_m  # type: ignore[method-assign]
+
+            # 3n. Single-turn batch circuit-breaker: [run_shell(fail), finish()] MUST abort before finish & pair 1:1
+            n_seen_msgs: list[list[dict[str, Any]]] = []
+
+            class _BatchFailLLM:
+                def __init__(self) -> None:
+                    self.n = 0
+                    self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+                async def _create(self, **kwargs: Any) -> Any:
+                    self.n += 1
+                    n_seen_msgs.append(kwargs["messages"])
+                    if self.n == 1:
+                        tc1 = SimpleNamespace(id="n_shell_fail", function=SimpleNamespace(name="run_shell", arguments=json.dumps({"command": "FORCE_FAIL"})))
+                        tc2 = SimpleNamespace(id="n_fin_should_skip", function=SimpleNamespace(name="finish", arguments=json.dumps({"summary": "不该直接完结"})))
+                        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="同批连发", tool_calls=[tc1, tc2]))], usage=SimpleNamespace(prompt_tokens=20, completion_tokens=10))
+                    tc3 = SimpleNamespace(id="n_fin_ok", function=SimpleNamespace(name="finish", arguments=json.dumps({"summary": "熔断重审后完结"})))
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="恢复完成", tool_calls=[tc3]))], usage=SimpleNamespace(prompt_tokens=20, completion_tokens=10))
+
+            orig_fake_exec_n = driver.execute_tool
+
+            async def _exec_force_fail(tool_name: str, args: dict[str, Any]) -> ToolExecResult:
+                if tool_name == "run_shell" and args.get("command") == "FORCE_FAIL":
+                    return ToolExecResult(ok=False, summary="命令执行失败：exit_code=1", effect_mad=0.0)
+                return await orig_fake_exec_n(tool_name, args)
+
+            driver.execute_tool = _exec_force_fail  # type: ignore[method-assign]
+            try:
+                agent_3n = ComputerUseAgent(
+                    driver,
+                    HarnessLLMClient(cfg.deepseek, client=_BatchFailLLM(), event_bus=bus),
+                    mw,
+                    gateway=gw,
+                    event_bus=bus,
+                    deliverables_root=td_path / "deliverables",
+                    logs_root=td_path / "logs",
+                    max_steps=4,
+                )
+                res_3n = await agent_3n.run("查一下当前时间", owner_id="ou_v2")
+                assert res_3n.steps_taken == 2 and res_3n.ok, (
+                    f"3n batch MUST circuit-break on run_shell failure and NOT run finish in step 1, got: {res_3n}"
+                )
+                n_asst = next(m for m in n_seen_msgs[1] if m.get("role") == "assistant")
+                n_tools = [m for m in n_seen_msgs[1] if m.get("role") == "tool"]
+                assert [tc["id"] for tc in n_asst["tool_calls"]] == ["n_shell_fail", "n_fin_should_skip"]
+                assert [tm["tool_call_id"] for tm in n_tools] == ["n_shell_fail", "n_fin_should_skip"]
+                assert "未执行" in n_tools[1]["content"] or "熔断" in n_tools[1]["content"], f"3n padded msg unexpected: {n_tools[1]['content']}"
+            finally:
+                driver.execute_tool = orig_fake_exec_n  # type: ignore[method-assign]
+
+            # 3o. LLM transient TimeoutError bounded retry (succeeds on 2nd attempt) + non-retryable 401 fast fail
+            class _FlakyTimeoutClient:
+                def __init__(self) -> None:
+                    self.calls = 0
+                    self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+                async def _create(self, **kwargs: Any) -> Any:
+                    self.calls += 1
+                    if self.calls == 1:
+                        raise TimeoutError("transient upstream timeout")
+                    tc = SimpleNamespace(id="o_ok", function=SimpleNamespace(name="finish", arguments=json.dumps({"summary": "重试成功"})))
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5))
+
+            flaky_raw = _FlakyTimeoutClient()
+            flaky_llm = HarnessLLMClient(cfg.deepseek, client=flaky_raw, event_bus=bus, max_retries=2, retry_base_delay=0.01)
+            resp_o = await flaky_llm.complete_with_tools([{"role": "user", "content": "ping"}], [], tier="flash")
+            assert flaky_raw.calls == 2 and len(resp_o.tool_calls) == 1 and resp_o.tool_calls[0].name == "finish"
+
+            class _Auth401Error(Exception):
+                status_code = 401
+
+            class _Auth401Client:
+                def __init__(self) -> None:
+                    self.calls = 0
+                    self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+                async def _create(self, **kwargs: Any) -> Any:
+                    self.calls += 1
+                    raise _Auth401Error("Invalid API key 401")
+
+            auth_raw = _Auth401Client()
+            auth_llm = HarnessLLMClient(cfg.deepseek, client=auth_raw, event_bus=bus, max_retries=2, retry_base_delay=0.01)
+            got_401 = False
+            try:
+                await auth_llm.complete_with_tools([{"role": "user", "content": "ping"}], [], tier="flash")
+            except _Auth401Error:
+                got_401 = True
+            assert got_401 and auth_raw.calls == 1, f"401 MUST NOT retry, calls={auth_raw.calls}"
         finally:
             driver.execute_tool = orig_exec  # type: ignore[method-assign]
 

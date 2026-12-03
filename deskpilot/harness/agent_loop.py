@@ -20,6 +20,7 @@ import hashlib
 import io
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -74,6 +75,77 @@ _REPEATED_WARNING = (
 _CURSOR_NAV_KEYS: frozenset[str] = frozenset(
     {"end", "home", "up", "down", "left", "right", "tab", "pageup", "pagedown", "ctrl+end", "ctrl+home"}
 )
+_DELIV_CANCEL_PHRASES: tuple[str, ...] = (
+    "不用保存",
+    "不需要保存",
+    "别保存",
+    "不保存",
+    "不要保存",
+    "不用发文件",
+    "不需要文件",
+    "不用文件",
+    "不用截图",
+    "不需要截图",
+    "不用导出",
+    "不需要导出",
+    "不用生成文件",
+    "不需要发文件",
+)
+_DELIV_VERBS: tuple[str, ...] = (
+    "保存",
+    "导出",
+    "留存",
+    "备份",
+    "发我",
+    "发给我",
+    "回传",
+    "生成",
+    "另存",
+    "输出",
+    "写入",
+    "写一份",
+    "整理成",
+    "做成",
+    "转成",
+    "打包",
+    "截屏",
+    "截图发",
+)
+_DELIV_NOUNS: tuple[str, ...] = (
+    "文件",
+    "截图",
+    "截屏",
+    "报告",
+    "文档",
+    "表格",
+    "附件",
+    "图片",
+    "压缩包",
+    "清单",
+    "纪要",
+    "汇总",
+)
+_DELIV_EXT_RE = re.compile(
+    r"(?:\.(?:md|txt|pdf|docx?|xlsx?|csv|json|png|jpe?g|zip|pptx?|html?|log)\b"
+    r"|\b(?:md|markdown|pdf|docx|xlsx|csv|json|png|jpg|jpeg|zip|ppt|pptx)\b)",
+    re.IGNORECASE,
+)
+
+
+def _goal_expects_deliverables(goal: str, steerings: list[str] | None = None) -> bool:
+    """Infer whether the user expects at least one persisted deliverable file."""
+    st_list = [s.strip() for s in (steerings or []) if s and s.strip()]
+    if st_list:
+        latest = st_list[-1]
+        if any(phrase in latest for phrase in _DELIV_CANCEL_PHRASES):
+            return False
+
+    combined = "\n".join([goal or "", *st_list])
+    has_verb = any(v in combined for v in _DELIV_VERBS)
+    if not has_verb:
+        return False
+    has_noun = any(n in combined for n in _DELIV_NOUNS) or bool(_DELIV_EXT_RE.search(combined))
+    return has_noun
 
 
 @dataclass(slots=True)
@@ -591,6 +663,7 @@ class ComputerUseAgent:
         default_agent: str = "antigravity",
         recent_history: str = "",
         initial_files: list[Path] | None = None,
+        require_deliverables: bool | None = None,
     ) -> AgentRunResult:
         ts_str = datetime.now().strftime("%Y%m%d_%H%M%S")
         run_id = f"run_{ts_str}_{uuid4().hex[:6]}"
@@ -620,6 +693,30 @@ class ComputerUseAgent:
         final_status = "max_steps"
         final_summary = f"达到安全防爆上限（{self.safety_max_steps} 步），任务未显式完结。"
         verified_deliverables: list[Path] = []
+        produced_files: list[Path] = []
+        produced_seen: set[str] = set()
+
+        def _collect_existing_produced_files() -> list[Path]:
+            found: list[Path] = []
+            seen_keys: set[str] = set()
+            candidates: list[Path] = list(produced_files)
+            try:
+                if run_deliverables_dir.is_dir():
+                    for p in sorted(run_deliverables_dir.rglob("*")):
+                        candidates.append(p)
+            except OSError:
+                pass
+            for p in candidates:
+                try:
+                    if not p.is_file() or p.stat().st_size <= 0:
+                        continue
+                    key = str(p.resolve()).lower()
+                except OSError:
+                    continue
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    found.append(p)
+            return found
 
         if initial_files:
             goal = f"{goal}\n（附带本地输入文件：{', '.join(str(p) for p in initial_files)}）"
@@ -879,14 +976,146 @@ class ComputerUseAgent:
                             break
                         self._emit_agent_step(state="running")
 
+                    # 2.5 Reject malformed JSON / non-dict tool arguments BEFORE executing any tool (including finish)
+                    if tc.parse_error:
+                        err_msg = (
+                            f"工具 {tname} 参数 JSON 解析失败（{tc.parse_error}），已拒绝执行。"
+                            "请修正为合法的 JSON 对象参数后重试。"
+                        )
+                        batch_results.append((tc.id, err_msg))
+                        _pad_remaining_tool_results(
+                            tc_idx + 1,
+                            f"未执行：前序工具 {tname} 参数 JSON 解析失败，已熔断本批后续动作。",
+                        )
+                        last_tc_ok = False
+                        last_result_brief = err_msg[:200]
+                        _append_trace(
+                            {
+                                "step": step_idx,
+                                "sub_idx": tc_idx + 1,
+                                "scope": current_obs.scope,
+                                "model_tier": llm_resp.tier,
+                                "escalation_reason": escalation_reason,
+                                "thought": llm_resp.thought[:300],
+                                "tool": tname,
+                                "args": targs,
+                                "mapped_px": None,
+                                "guardrail_verdict": "invalid_tool_args",
+                                "effect_mad": None,
+                                "stagnant": True,
+                                "steering_injected": fresh_steerings,
+                                "elapsed_ms": round((time.perf_counter() - step_t0) * 1000.0, 1),
+                            }
+                        )
+                        break
+
                     # 3. Harness Meta-Tools (`finish`, `request_human_handoff`)
                     if tname == "finish":
                         fin_sum = str(targs.get("summary") or llm_resp.thought or "任务已完成").strip()
-                        raw_delivs = targs.get("deliverable_paths") or []
-                        if not isinstance(raw_delivs, list):
+                        raw_delivs = targs.get("deliverable_paths")
+                        if isinstance(raw_delivs, str):
+                            raw_delivs = [raw_delivs] if raw_delivs.strip() else []
+                        elif not isinstance(raw_delivs, list):
                             raw_delivs = []
+                        declared_paths = [str(x).strip() for x in raw_delivs if str(x).strip()]
+
+                        missing_paths: list[str] = []
+                        empty_paths: list[str] = []
+                        for p_str in declared_paths:
+                            p_obj = Path(p_str)
+                            if not p_obj.is_file():
+                                missing_paths.append(p_str)
+                            else:
+                                try:
+                                    if p_obj.stat().st_size == 0:
+                                        empty_paths.append(p_str)
+                                except OSError:
+                                    missing_paths.append(p_str)
+
+                        if missing_paths or empty_paths:
+                            reasons: list[str] = []
+                            if missing_paths:
+                                reasons.append(f"声明的交付文件不存在（{', '.join(missing_paths)}）")
+                            if empty_paths:
+                                reasons.append(f"声明的交付文件为 0 字节空文件（{', '.join(empty_paths)}）")
+                            err_msg = (
+                                f"finish 被拒绝：{'；'.join(reasons)}。"
+                                "请先核对正确路径或将真实非空内容落盘保存后，再重新调用 finish。"
+                            )
+                            batch_results.append((tc.id, err_msg))
+                            _pad_remaining_tool_results(
+                                tc_idx + 1,
+                                "未执行：前序 finish 交付校验未通过，已熔断本批后续动作。",
+                            )
+                            last_tc_ok = False
+                            last_result_brief = err_msg[:200]
+                            _append_trace(
+                                {
+                                    "step": step_idx,
+                                    "sub_idx": tc_idx + 1,
+                                    "scope": current_obs.scope,
+                                    "model_tier": llm_resp.tier,
+                                    "escalation_reason": escalation_reason,
+                                    "thought": llm_resp.thought[:300],
+                                    "tool": "finish",
+                                    "args": targs,
+                                    "mapped_px": None,
+                                    "guardrail_verdict": "missing_deliverable",
+                                    "effect_mad": None,
+                                    "stagnant": True,
+                                    "steering_injected": fresh_steerings,
+                                    "elapsed_ms": round((time.perf_counter() - step_t0) * 1000.0, 1),
+                                }
+                            )
+                            break
+
+                        expected_deliverables = (
+                            require_deliverables
+                            if require_deliverables is not None
+                            else _goal_expects_deliverables(goal, steerings)
+                        )
+                        existing_produced_files = _collect_existing_produced_files()
+                        if not declared_paths and (expected_deliverables or existing_produced_files):
+                            if existing_produced_files:
+                                files_str = ", ".join(str(p) for p in existing_produced_files[:10])
+                                err_msg = (
+                                    f"finish 被拒绝：deliverable_paths 为空，但检测到本轮已产出文件 [{files_str}]。"
+                                    "请核验后将真实文件路径填入 deliverable_paths 再重新调用 finish。"
+                                )
+                            else:
+                                err_msg = (
+                                    f"finish 被拒绝：当前任务要求交付文件，但 deliverable_paths 为空且产出目录为空（{run_deliverables_dir}）。"
+                                    "请先保存非空文件，再填入 deliverable_paths 重新调用 finish。"
+                                )
+                            batch_results.append((tc.id, err_msg))
+                            _pad_remaining_tool_results(
+                                tc_idx + 1,
+                                "未执行：前序 finish 缺少必交文件，已熔断本批后续动作。",
+                            )
+                            last_tc_ok = False
+                            last_result_brief = err_msg[:200]
+                            _append_trace(
+                                {
+                                    "step": step_idx,
+                                    "sub_idx": tc_idx + 1,
+                                    "scope": current_obs.scope,
+                                    "model_tier": llm_resp.tier,
+                                    "escalation_reason": escalation_reason,
+                                    "thought": llm_resp.thought[:300],
+                                    "tool": "finish",
+                                    "args": targs,
+                                    "mapped_px": None,
+                                    "guardrail_verdict": "missing_required_deliverable",
+                                    "effect_mad": None,
+                                    "stagnant": True,
+                                    "steering_injected": fresh_steerings,
+                                    "elapsed_ms": round((time.perf_counter() - step_t0) * 1000.0, 1),
+                                }
+                            )
+                            break
+
                         verified_deliverables = await self._deliver_verified_artifacts(
-                            fin_sum, [str(x) for x in raw_delivs], owner_id
+                            fin_sum, declared_paths, owner_id
                         )
                         final_status = "finished"
                         final_summary = fin_sum
@@ -1069,8 +1298,27 @@ class ComputerUseAgent:
                         local_mad=res.local_mad,
                     )
 
+                    if res.deliverables:
+                        for dp in res.deliverables:
+                            try:
+                                p_dp = Path(dp)
+                                if p_dp.is_file() and p_dp.stat().st_size > 0:
+                                    k_dp = str(p_dp.resolve()).lower()
+                                    if k_dp not in produced_seen:
+                                        produced_seen.add(k_dp)
+                                        produced_files.append(p_dp)
+                            except OSError:
+                                pass
+
                     if res.observation is not None:
                         current_obs = res.observation
+
+                    if not res.ok and tc_idx + 1 < len(batch_tcs):
+                        _pad_remaining_tool_results(
+                            tc_idx + 1,
+                            f"未执行：前序工具 {tname} 执行失败，已熔断本批后续动作。",
+                        )
+                        break
 
                 if batch_results:
                     records.append(

@@ -12,6 +12,7 @@ Features:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -33,6 +34,7 @@ class LLMToolCall:
     id: str
     name: str
     arguments: dict[str, Any]
+    parse_error: str = ""
 
 
 @dataclass(slots=True)
@@ -107,6 +109,63 @@ def _parse_json_fallback_tool_calls(content: str) -> tuple[str, list[LLMToolCall
     return thought, calls
 
 
+_NON_RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({400, 401, 403, 404, 422})
+_RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
+_RETRYABLE_EXC_NAMES: frozenset[str] = frozenset(
+    {
+        "APITimeoutError",
+        "APIConnectionError",
+        "RateLimitError",
+        "InternalServerError",
+        "ReadTimeout",
+        "ConnectTimeout",
+        "ConnectError",
+        "RemoteProtocolError",
+    }
+)
+
+
+def _is_retryable_llm_error(exc: Exception) -> bool:
+    """Return True only for transient network/timeout/rate-limit/5xx errors; never retry 400/401/403."""
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None:
+        resp = getattr(exc, "response", None)
+        status_code = getattr(resp, "status_code", None)
+    if isinstance(status_code, int):
+        if status_code in _NON_RETRYABLE_STATUS_CODES:
+            return False
+        if status_code in _RETRYABLE_STATUS_CODES:
+            return True
+
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError)):
+        return True
+
+    cls_name = type(exc).__name__
+    if cls_name in _RETRYABLE_EXC_NAMES:
+        return True
+
+    err_low = str(exc).lower()
+    if any(tok in err_low for tok in ("400", "401", "403", "invalid_api_key", "unauthorized", "forbidden")):
+        return False
+    if any(
+        tok in err_low
+        for tok in (
+            "timeout",
+            "timed out",
+            "rate limit",
+            "429",
+            "502",
+            "503",
+            "504",
+            "connection reset",
+            "temporarily unavailable",
+            "overloaded",
+        )
+    ):
+        return True
+    return False
+
+
 class HarnessLLMClient:
     """Dual-tier (flash / pro) multimodal tool-calling client."""
 
@@ -116,9 +175,13 @@ class HarnessLLMClient:
         *,
         client: Any | None = None,
         event_bus: Any | None = None,
+        max_retries: int = 2,
+        retry_base_delay: float = 0.6,
     ) -> None:
         self.config = config
         self._event_bus = event_bus
+        self.max_retries = max(0, int(max_retries))
+        self.retry_base_delay = max(0.0, float(retry_base_delay))
         if client is not None:
             self._client = client
         else:
@@ -129,6 +192,28 @@ class HarnessLLMClient:
                 base_url=config.base_url,
                 timeout=config.timeout_seconds,
             )
+
+    async def _create_with_retry(self, req_kwargs: dict[str, Any]) -> Any:
+        attempt = 0
+        while True:
+            try:
+                return await self._client.chat.completions.create(**req_kwargs)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if attempt >= self.max_retries or not _is_retryable_llm_error(exc):
+                    raise
+                delay = self.retry_base_delay * (2**attempt)
+                attempt += 1
+                logger.warning(
+                    "[HarnessLLM] Transient LLM error on attempt %d/%d (%s); retrying in %.2fs",
+                    attempt,
+                    self.max_retries,
+                    exc,
+                    delay,
+                )
+                if delay > 0:
+                    await asyncio.sleep(delay)
 
     def update_models(
         self,
@@ -175,7 +260,9 @@ class HarnessLLMClient:
         t0 = time.perf_counter()
         used_fallback = False
         try:
-            resp = await self._client.chat.completions.create(**kwargs)
+            resp = await self._create_with_retry(kwargs)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             err_low = str(exc).lower()
             # Graceful degrade if upstream relay rejects `tools` or `extra_body`
@@ -212,7 +299,7 @@ class HarnessLLMClient:
                 }
                 if not is_pro:
                     fb_kwargs["temperature"] = 0.1
-                resp = await self._client.chat.completions.create(**fb_kwargs)
+                resp = await self._create_with_retry(fb_kwargs)
             else:
                 raise
 
@@ -232,20 +319,30 @@ class HarnessLLMClient:
                 continue
             fname = str(getattr(fn, "name", "") or "").strip()
             raw_args = getattr(fn, "arguments", "{}")
+            parse_err = ""
             if isinstance(raw_args, dict):
                 parsed_args = raw_args
-            else:
-                try:
-                    parsed_args = json.loads(str(raw_args or "{}"))
-                except json.JSONDecodeError:
-                    parsed_args = {}
-            if not isinstance(parsed_args, dict):
+            elif raw_args is None or (isinstance(raw_args, str) and not raw_args.strip()):
                 parsed_args = {}
+            else:
+                raw_str = str(raw_args)
+                try:
+                    loaded = json.loads(raw_str)
+                except json.JSONDecodeError as exc:
+                    parsed_args = {}
+                    parse_err = f"JSON 解析失败：{exc.msg}（raw={raw_str[:200]}）"
+                else:
+                    if isinstance(loaded, dict):
+                        parsed_args = loaded
+                    else:
+                        parsed_args = {}
+                        parse_err = f"工具参数必须是 JSON 对象（dict），实际类型为 {type(loaded).__name__}（raw={raw_str[:200]}）"
             calls.append(
                 LLMToolCall(
                     id=str(getattr(tc, "id", "") or f"call_{idx}"),
                     name=fname,
                     arguments=parsed_args,
+                    parse_error=parse_err,
                 )
             )
 
