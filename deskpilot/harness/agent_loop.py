@@ -24,7 +24,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Awaitable, TypeVar
 from uuid import uuid4
 
 from PIL import Image, ImageDraw
@@ -37,6 +37,32 @@ if TYPE_CHECKING:
     from deskpilot.gateway_feishu import FeishuGateway
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+MAX_TOOL_CALLS_PER_TURN = 5
+
+
+async def await_active(coro: Awaitable[T], interrupt_event: asyncio.Event) -> tuple[bool, T | None]:
+    """Await `coro` concurrently with `interrupt_event`; cancels in-flight task in < 0.05s on interrupt."""
+    if interrupt_event.is_set():
+        close_fn = getattr(coro, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+        return True, None
+    main_task = asyncio.create_task(coro)  # type: ignore[arg-type]
+    int_task = asyncio.create_task(interrupt_event.wait())
+    done, pending = await asyncio.wait(
+        (main_task, int_task), return_when=asyncio.FIRST_COMPLETED
+    )
+    for p in pending:
+        p.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+    if main_task in done and not main_task.cancelled():
+        return False, main_task.result()
+    return True, None
 
 IMAGE_SUFFIXES: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif"})
 CANCEL_COMMANDS: frozenset[str] = frozenset(
@@ -82,6 +108,8 @@ class _StepRecord:
     output_hash: str = ""
     mapped_px: tuple[int, int] | None = None
     local_mad: float | None = None
+    batch_calls: list[dict[str, Any]] = field(default_factory=list)
+    batch_results: list[tuple[str, str]] = field(default_factory=list)
 
 
 def _harness_meta_tool_schemas() -> list[dict[str, Any]]:
@@ -192,6 +220,7 @@ class ComputerUseAgent:
         self._pause_requested = False
         self._running = False
         self._gate_event = asyncio.Event()
+        self._interrupt_event = asyncio.Event()
         self._gate_decision = ""
 
         self._runtime_state: dict[str, Any] = {
@@ -251,6 +280,7 @@ class ComputerUseAgent:
             self.gateway.cancel_pending_approvals("cancelled_by_owner")
         self._gate_decision = "stop"
         self._gate_event.set()
+        self._interrupt_event.set()
 
     def inject_steering(self, text: str) -> str:
         clean = (text or "").strip()
@@ -268,6 +298,7 @@ class ComputerUseAgent:
         self._pause_requested = False
         self._gate_decision = "steering"
         self._gate_event.set()
+        self._interrupt_event.set()
         self._emit_agent_step(last_result_brief=f"📝 已收到实时纠偏，即将转向：{clean[:120]}")
         return "steered"
 
@@ -377,9 +408,10 @@ class ComputerUseAgent:
             "2. 读长文件：读取本地文本/Markdown/JSON/代码文件时优先用 read_text_file(path, offset, max_chars) 分页读取，不要用 run_shell 反复截断重读。\n"
             "3. 判生效与防循环：每次点击/输入都会返回 effect_mad；严禁重复执行完全相同的命令或点击无效坐标。\n"
             "4. 编辑器定位与输入：在编辑器/文档追加或写入文字时，优先直接调用 keyboard_input(text=..., x=..., y=...) 一步定位并输入，或在点击/Ctrl+End 定位光标后立即调用 keyboard_input 写入；放光标/移动光标的全屏 effect_mad 天然接近 0，切勿因 effect_mad 很小而反复原地重点击。\n"
-            "5. 等待加载：看到「正在进入/加载中」等过渡态时调用 wait(seconds=1.5)，不要急躁乱点。\n"
-            "6. 安全底线：遇到密码输入框、扫码登录、手机确认、图形/滑块验证码或监考界面，立即调用 request_human_handoff。\n"
-            "7. 交付核验：所有需保存/导出的产出文件优先存放在【本轮专属产出目录】内，完成时调用 finish(summary, deliverable_paths=[...])。\n"
+            "5. 单回合批处理与局部放大镜：一回合内可连发 2-4 个连贯动作（如点击聚焦 -> Ctrl+End -> keyboard_input 写入，上限 5 条/轮）以成倍提速；若看不清局部小字、图标或光标，调用 crop_zoom(x1, y1, x2, y2) 获取高清局部放大图。\n"
+            "6. 等待加载：看到「正在进入/加载中」等过渡态时调用 wait(seconds=1.5)，不要急躁乱点。\n"
+            "7. 安全底线：遇到密码输入框、扫码登录、手机确认、图形/滑块验证码或监考界面，立即调用 request_human_handoff。\n"
+            "8. 交付核验：所有需保存/导出的产出文件优先存放在【本轮专属产出目录】内，完成时调用 finish(summary, deliverable_paths=[...])。\n"
         )
 
     def _build_messages(
@@ -389,6 +421,7 @@ class ComputerUseAgent:
         records: list[_StepRecord],
         current_obs: ObservationFrame,
         fresh_steerings: list[str],
+        pending_crop: tuple[bytes, list[float]] | None = None,
     ) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
 
@@ -415,10 +448,26 @@ class ComputerUseAgent:
                 }
             )
 
-        # 2. Authentic OpenAI multi-turn `assistant(tool_calls) -> tool(tool_call_id)` for recent 8 steps
+        # 2. Authentic OpenAI multi-turn `assistant(tool_calls=[...]) -> tool(tool_call_id)` for recent 8 turns
         recent_records = records[-8:]
         for r in recent_records:
-            if r.tool:
+            if r.batch_calls:
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": r.thought or "",
+                        "tool_calls": r.batch_calls,
+                    }
+                )
+                for tid, tres in r.batch_results:
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tid,
+                            "content": tres[:6500],
+                        }
+                    )
+            elif r.tool:
                 messages.append(
                     {
                         "role": "assistant",
@@ -446,7 +495,7 @@ class ComputerUseAgent:
                 messages.append({"role": "assistant", "content": r.thought or ""})
                 messages.append({"role": "user", "content": r.result_full[:400]})
 
-        # 3. Sliding 2-frame visual window: attach previous frame (if any) + current frame
+        # 3. Sliding 2-frame visual window: attach previous frame (if any) + current frame (+ optional crop_zoom)
         user_parts: list[dict[str, Any]] = []
         if recent_records and recent_records[-1].jpeg_bytes:
             prev_url = compress_image_to_data_url(recent_records[-1].jpeg_bytes, max_side=1280, quality=80)
@@ -469,6 +518,19 @@ class ComputerUseAgent:
         cur_url = compress_image_to_data_url(current_obs.jpeg_bytes, max_side=1280, quality=80)
         if cur_url:
             user_parts.append({"type": "image_url", "image_url": {"url": cur_url}})
+
+        if pending_crop is not None and pending_crop[0]:
+            crop_url = compress_image_to_data_url(pending_crop[0], max_side=1280, quality=90)
+            if crop_url:
+                box = pending_crop[1]
+                user_parts.append(
+                    {
+                        "type": "text",
+                        "text": f"【局部无损放大图 crop_zoom 区域 ({box[0]:.0f},{box[1]:.0f})->({box[2]:.0f},{box[3]:.0f})】",
+                    }
+                )
+                user_parts.append({"type": "image_url", "image_url": {"url": crop_url}})
+
         messages.append({"role": "user", "content": user_parts})
         return messages
 
@@ -542,11 +604,13 @@ class ComputerUseAgent:
         self._pause_requested = False
         self._running = True
         self._gate_event.clear()
+        self._interrupt_event.clear()
         self._drain_steerings()
 
         all_tools = self.driver.tool_schemas() + _harness_meta_tool_schemas()
         steerings: list[str] = []
         records: list[_StepRecord] = []
+        pending_crop: tuple[bytes, list[float]] | None = None
         no_progress_streak = 0
         flash_calls = 0
         pro_calls = 0
@@ -632,9 +696,27 @@ class ComputerUseAgent:
                     records=records,
                     current_obs=current_obs,
                     fresh_steerings=fresh_steerings,
+                    pending_crop=pending_crop,
                 )
+                pending_crop = None
 
-                llm_resp = await self.llm.complete_with_tools(msgs, all_tools, tier=tier)
+                # Clear interrupt latch right before launching in-flight LLM call (only if queue is empty)
+                if self._steering_queue.empty() and not self._cancel_requested:
+                    self._interrupt_event.clear()
+
+                interrupted, llm_resp = await await_active(
+                    self.llm.complete_with_tools(msgs, all_tools, tier=tier),
+                    self._interrupt_event,
+                )
+                self._interrupt_event.clear()
+                if interrupted or llm_resp is None:
+                    if self._cancel_requested:
+                        final_status = "cancelled"
+                        final_summary = "主人已停止当前任务。"
+                        break
+                    no_progress_streak = 0
+                    continue
+
                 if llm_resp.tier == "pro":
                     pro_calls += 1
                 else:
@@ -715,203 +797,262 @@ class ComputerUseAgent:
                         no_progress_streak = 0
                     continue
 
-                tc = llm_resp.tool_calls[0]
-                tname = tc.name
-                targs = tc.arguments
-                args_brief = json.dumps(targs, ensure_ascii=False)[:140]
+                # Execute up to MAX_TOOL_CALLS_PER_TURN (5) tool calls sequentially in this turn,
+                # strictly pairing every assistant tool_call id with a matching `role="tool"` result!
+                batch_tcs = llm_resp.tool_calls[:MAX_TOOL_CALLS_PER_TURN]
+                assistant_tool_calls = [
+                    {
+                        "id": c.id,
+                        "type": "function",
+                        "function": {
+                            "name": c.name,
+                            "arguments": json.dumps(c.arguments, ensure_ascii=False),
+                        },
+                    }
+                    for c in batch_tcs
+                ]
+                batch_results: list[tuple[str, str]] = []
+                turn_start_obs = current_obs
+                turn_had_progress = False
+                turn_all_stagnant = True
+                turn_finished_run = False
+                turn_preempted = False
+                last_tc_name = batch_tcs[0].name
+                last_tc_args: dict[str, Any] = batch_tcs[0].arguments
+                last_tc_brief = json.dumps(last_tc_args, ensure_ascii=False)[:140]
+                last_tc_ok = True
+                last_tc_mad: float | None = None
+                last_tc_local_mad: float | None = None
+                last_tc_px: tuple[int, int] | None = None
+                last_tc_sig = ""
+                last_tc_hash = ""
+                prev_rec_for_batch: _StepRecord | None = records[-1] if records else None
 
-                # Emit pre-execution `agent_step` so Qt6 panel shows real-time thought & next tool BEFORE acting!
-                self._emit_agent_step(
-                    state="running",
-                    step=step_idx,
-                    no_progress_streak=no_progress_streak,
-                    tier=llm_resp.tier,
-                    model=llm_resp.model,
-                    thought=llm_resp.thought[:300],
-                    next_tool=tname,
-                    next_args_brief=args_brief,
-                    last_result_brief=last_result_brief,
-                    effect_mad=(records[-1].effect_mad if records else None),
-                )
+                def _pad_remaining_tool_results(start_idx: int, reason_msg: str) -> None:
+                    for rem in batch_tcs[start_idx:]:
+                        batch_results.append((rem.id, reason_msg))
 
-                # Pause / Single-Step Gate BEFORE tool execution (never holds SeatLock)
-                if self._step_mode == "step" or self._pause_requested:
-                    gate_state = "waiting_step" if self._step_mode == "step" else "paused"
-                    dec = await self._wait_for_gate(gate_state)
-                    if dec == "stop" or self._cancel_requested:
+                for tc_idx, tc in enumerate(batch_tcs):
+                    if self._cancel_requested:
+                        _pad_remaining_tool_results(tc_idx, "未执行：主人已停止当前任务。")
                         final_status = "cancelled"
                         final_summary = "主人已停止当前任务。"
+                        turn_finished_run = True
                         break
-                    if dec == "steering":
-                        continue
-                    self._emit_agent_step(state="running")
+                    if not self._steering_queue.empty():
+                        _pad_remaining_tool_results(tc_idx, "未执行：收到主人实时纠偏，已抢占转向。")
+                        no_progress_streak = 0
+                        turn_preempted = True
+                        break
 
-                # 3. Harness Meta-Tools (`finish`, `request_human_handoff`)
-                if tname == "finish":
-                    fin_sum = str(targs.get("summary") or llm_resp.thought or "任务已完成").strip()
-                    raw_delivs = targs.get("deliverable_paths") or []
-                    if not isinstance(raw_delivs, list):
-                        raw_delivs = []
-                    verified_deliverables = await self._deliver_verified_artifacts(
-                        fin_sum, [str(x) for x in raw_delivs], owner_id
+                    tname = tc.name
+                    targs = tc.arguments
+                    args_brief = json.dumps(targs, ensure_ascii=False)[:140]
+                    last_tc_name, last_tc_args, last_tc_brief = tname, targs, args_brief
+
+                    self._emit_agent_step(
+                        state="running",
+                        step=step_idx,
+                        no_progress_streak=no_progress_streak,
+                        tier=llm_resp.tier,
+                        model=llm_resp.model,
+                        thought=llm_resp.thought[:300],
+                        next_tool=tname,
+                        next_args_brief=args_brief,
+                        last_result_brief=last_result_brief,
+                        effect_mad=(records[-1].effect_mad if records else None),
                     )
-                    final_status = "finished"
-                    final_summary = fin_sum
+
+                    # Pause / Single-Step Gate BEFORE tool execution (never holds SeatLock)
+                    if self._step_mode == "step" or self._pause_requested:
+                        gate_state = "waiting_step" if self._step_mode == "step" else "paused"
+                        dec = await self._wait_for_gate(gate_state)
+                        if dec == "stop" or self._cancel_requested:
+                            _pad_remaining_tool_results(tc_idx, "未执行：主人已停止当前任务。")
+                            final_status = "cancelled"
+                            final_summary = "主人已停止当前任务。"
+                            turn_finished_run = True
+                            break
+                        if dec == "steering":
+                            _pad_remaining_tool_results(tc_idx, "未执行：收到主人实时纠偏，已抢占转向。")
+                            turn_preempted = True
+                            break
+                        self._emit_agent_step(state="running")
+
+                    # 3. Harness Meta-Tools (`finish`, `request_human_handoff`)
+                    if tname == "finish":
+                        fin_sum = str(targs.get("summary") or llm_resp.thought or "任务已完成").strip()
+                        raw_delivs = targs.get("deliverable_paths") or []
+                        if not isinstance(raw_delivs, list):
+                            raw_delivs = []
+                        verified_deliverables = await self._deliver_verified_artifacts(
+                            fin_sum, [str(x) for x in raw_delivs], owner_id
+                        )
+                        final_status = "finished"
+                        final_summary = fin_sum
+                        batch_results.append((tc.id, f"任务已完成：{fin_sum}"))
+                        _pad_remaining_tool_results(tc_idx + 1, "未执行：任务已完结。")
+                        _append_trace(
+                            {
+                                "step": step_idx,
+                                "scope": current_obs.scope,
+                                "model_tier": llm_resp.tier,
+                                "escalation_reason": escalation_reason,
+                                "thought": llm_resp.thought[:300],
+                                "tool": "finish",
+                                "args": targs,
+                                "mapped_px": None,
+                                "guardrail_verdict": "green_light",
+                                "effect_mad": None,
+                                "stagnant": False,
+                                "steering_injected": fresh_steerings,
+                                "elapsed_ms": round((time.perf_counter() - step_t0) * 1000.0, 1),
+                            }
+                        )
+                        turn_finished_run = True
+                        break
+
+                    if tname == "request_human_handoff":
+                        h_reason = str(targs.get("reason") or "需要主人人工接管").strip()
+                        await self.middleware._push_handoff_alert(h_reason, current_obs, owner_id)
+                        final_status = "human_handoff"
+                        final_summary = h_reason
+                        batch_results.append((tc.id, f"已转交人工接管：{h_reason}"))
+                        _pad_remaining_tool_results(tc_idx + 1, "未执行：已转交人工接管。")
+                        _append_trace(
+                            {
+                                "step": step_idx,
+                                "scope": current_obs.scope,
+                                "model_tier": llm_resp.tier,
+                                "escalation_reason": escalation_reason,
+                                "thought": llm_resp.thought[:300],
+                                "tool": "request_human_handoff",
+                                "args": targs,
+                                "mapped_px": None,
+                                "guardrail_verdict": "human_handoff",
+                                "effect_mad": None,
+                                "stagnant": False,
+                                "steering_injected": fresh_steerings,
+                                "elapsed_ms": round((time.perf_counter() - step_t0) * 1000.0, 1),
+                            }
+                        )
+                        turn_finished_run = True
+                        break
+
+                    # 4. Layer 4 GuardrailMiddleware check BEFORE executing device tool
+                    mv = await self.middleware.check_before_tool(
+                        run_id,
+                        step_idx,
+                        tname,
+                        targs,
+                        current_obs,
+                        owner_id=owner_id,
+                    )
+                    if not mv.allowed:
+                        _append_trace(
+                            {
+                                "step": step_idx,
+                                "scope": current_obs.scope,
+                                "model_tier": llm_resp.tier,
+                                "escalation_reason": escalation_reason,
+                                "thought": llm_resp.thought[:300],
+                                "tool": tname,
+                                "args": targs,
+                                "mapped_px": None,
+                                "guardrail_verdict": mv.status,
+                                "effect_mad": None,
+                                "stagnant": False,
+                                "steering_injected": fresh_steerings,
+                                "elapsed_ms": round((time.perf_counter() - step_t0) * 1000.0, 1),
+                            }
+                        )
+                        batch_results.append((tc.id, mv.reason))
+                        _pad_remaining_tool_results(tc_idx + 1, f"未执行：前序动作已中止（{mv.status}）。")
+                        if mv.status == "superseded":
+                            turn_preempted = True
+                            break
+                        if mv.status == "human_handoff":
+                            final_status = "human_handoff"
+                            final_summary = mv.reason
+                            turn_finished_run = True
+                            break
+                        final_status = "cancelled"
+                        final_summary = mv.reason
+                        turn_finished_run = True
+                        break
+
+                    # 5. Execute atomic device tool
+                    prev_obs = current_obs
+                    try:
+                        res: ToolExecResult = await self.driver.execute_tool(tname, targs)
+                    except Exception as exc:
+                        res = ToolExecResult(ok=False, summary=f"工具执行异常：{exc}")
+
+                    if res.mapped_px is not None and prev_obs.jpeg_bytes:
+                        try:
+                            cross_jpg = _draw_click_crosshair(
+                                prev_obs.jpeg_bytes, res.mapped_px[0], res.mapped_px[1], prev_obs
+                            )
+                            if cross_jpg:
+                                suffix = f"_{tc_idx + 1}" if len(batch_tcs) > 1 else ""
+                                (trace_dir / f"step_{step_idx:02d}_click{suffix}.jpg").write_bytes(cross_jpg)
+                        except OSError:
+                            pass
+
+                    if tname == "crop_zoom" and res.ok and isinstance(res.data.get("crop_jpeg_bytes"), bytes):
+                        crop_b = res.data["crop_jpeg_bytes"]
+                        box_n = res.data.get("box_norm") or [0.0, 0.0, 1000.0, 1000.0]
+                        pending_crop = (crop_b, [float(v) for v in box_n[:4]])
+
+                    call_sig = _canonical_call_sig(tname, targs)
+                    out_hash = _short_hash(res.summary) if tname in ("run_shell", "read_text_file") else ""
+                    stagnant, repeated = self._is_no_progress(
+                        tool_name=tname,
+                        args=targs,
+                        call_sig=call_sig,
+                        output_hash=out_hash,
+                        res=res,
+                        prev_record=prev_rec_for_batch,
+                    )
+
+                    result_text = res.summary[:6400]
+                    if repeated:
+                        result_text += _REPEATED_WARNING
+                    batch_results.append((tc.id, result_text))
+
+                    if not stagnant:
+                        turn_had_progress = True
+                        turn_all_stagnant = False
+
+                    last_tc_ok = res.ok
+                    last_tc_mad = res.effect_mad
+                    last_tc_local_mad = res.local_mad
+                    last_tc_px = res.mapped_px
+                    last_tc_sig = call_sig
+                    last_tc_hash = out_hash
+                    last_result_brief = result_text[:200]
+
                     _append_trace(
                         {
                             "step": step_idx,
-                            "scope": current_obs.scope,
-                            "model_tier": llm_resp.tier,
-                            "escalation_reason": escalation_reason,
-                            "thought": llm_resp.thought[:300],
-                            "tool": "finish",
-                            "args": targs,
-                            "mapped_px": None,
-                            "guardrail_verdict": "green_light",
-                            "effect_mad": None,
-                            "stagnant": False,
-                            "steering_injected": fresh_steerings,
-                            "elapsed_ms": round((time.perf_counter() - step_t0) * 1000.0, 1),
-                        }
-                    )
-                    break
-
-                if tname == "request_human_handoff":
-                    h_reason = str(targs.get("reason") or "需要主人人工接管").strip()
-                    await self.middleware._push_handoff_alert(h_reason, current_obs, owner_id)
-                    final_status = "human_handoff"
-                    final_summary = h_reason
-                    _append_trace(
-                        {
-                            "step": step_idx,
-                            "scope": current_obs.scope,
-                            "model_tier": llm_resp.tier,
-                            "escalation_reason": escalation_reason,
-                            "thought": llm_resp.thought[:300],
-                            "tool": "request_human_handoff",
-                            "args": targs,
-                            "mapped_px": None,
-                            "guardrail_verdict": "human_handoff",
-                            "effect_mad": None,
-                            "stagnant": False,
-                            "steering_injected": fresh_steerings,
-                            "elapsed_ms": round((time.perf_counter() - step_t0) * 1000.0, 1),
-                        }
-                    )
-                    break
-
-                # 4. Layer 4 GuardrailMiddleware check BEFORE executing device tool
-                mv = await self.middleware.check_before_tool(
-                    run_id,
-                    step_idx,
-                    tname,
-                    targs,
-                    current_obs,
-                    owner_id=owner_id,
-                )
-                if not mv.allowed:
-                    _append_trace(
-                        {
-                            "step": step_idx,
-                            "scope": current_obs.scope,
+                            "sub_idx": tc_idx + 1,
+                            "scope": prev_obs.scope,
                             "model_tier": llm_resp.tier,
                             "escalation_reason": escalation_reason,
                             "thought": llm_resp.thought[:300],
                             "tool": tname,
                             "args": targs,
-                            "mapped_px": None,
+                            "mapped_px": list(res.mapped_px) if res.mapped_px else None,
                             "guardrail_verdict": mv.status,
-                            "effect_mad": None,
-                            "stagnant": False,
+                            "effect_mad": res.effect_mad,
+                            "local_mad": res.local_mad,
+                            "stagnant": stagnant,
                             "steering_injected": fresh_steerings,
                             "elapsed_ms": round((time.perf_counter() - step_t0) * 1000.0, 1),
                         }
                     )
-                    if mv.status == "superseded":
-                        records.append(
-                            _StepRecord(
-                                step=step_idx,
-                                tool_call_id=tc.id,
-                                thought=llm_resp.thought,
-                                tool=tname,
-                                args=targs,
-                                args_brief=args_brief,
-                                ok=False,
-                                effect_mad=None,
-                                result_full=mv.reason,
-                                jpeg_bytes=current_obs.jpeg_bytes,
-                            )
-                        )
-                        continue
-                    if mv.status == "human_handoff":
-                        final_status = "human_handoff"
-                        final_summary = mv.reason
-                        break
-                    final_status = "cancelled"
-                    final_summary = mv.reason
-                    break
 
-                # 5. Execute atomic device tool
-                prev_obs = current_obs
-                try:
-                    res: ToolExecResult = await self.driver.execute_tool(tname, targs)
-                except Exception as exc:
-                    res = ToolExecResult(ok=False, summary=f"工具执行异常：{exc}")
-
-                if res.mapped_px is not None and prev_obs.jpeg_bytes:
-                    try:
-                        cross_jpg = _draw_click_crosshair(
-                            prev_obs.jpeg_bytes, res.mapped_px[0], res.mapped_px[1], prev_obs
-                        )
-                        if cross_jpg:
-                            (trace_dir / f"step_{step_idx:02d}_click.jpg").write_bytes(cross_jpg)
-                    except OSError:
-                        pass
-
-                call_sig = _canonical_call_sig(tname, targs)
-                out_hash = _short_hash(res.summary) if tname in ("run_shell", "read_text_file") else ""
-                prev_rec = records[-1] if records else None
-                stagnant, repeated = self._is_no_progress(
-                    tool_name=tname,
-                    args=targs,
-                    call_sig=call_sig,
-                    output_hash=out_hash,
-                    res=res,
-                    prev_record=prev_rec,
-                )
-
-                result_text = res.summary[:6400]
-                if repeated:
-                    result_text += _REPEATED_WARNING
-
-                if stagnant:
-                    no_progress_streak += 1
-                    stagnant_steps += 1
-                else:
-                    no_progress_streak = 0
-
-                last_result_brief = result_text[:200]
-                _append_trace(
-                    {
-                        "step": step_idx,
-                        "scope": prev_obs.scope,
-                        "model_tier": llm_resp.tier,
-                        "escalation_reason": escalation_reason,
-                        "thought": llm_resp.thought[:300],
-                        "tool": tname,
-                        "args": targs,
-                        "mapped_px": list(res.mapped_px) if res.mapped_px else None,
-                        "guardrail_verdict": mv.status,
-                        "effect_mad": res.effect_mad,
-                        "local_mad": res.local_mad,
-                        "stagnant": stagnant,
-                        "steering_injected": fresh_steerings,
-                        "elapsed_ms": round((time.perf_counter() - step_t0) * 1000.0, 1),
-                    }
-                )
-
-                records.append(
-                    _StepRecord(
+                    prev_rec_for_batch = _StepRecord(
                         step=step_idx,
                         tool_call_id=tc.id,
                         thought=llm_resp.thought,
@@ -927,10 +1068,42 @@ class ComputerUseAgent:
                         mapped_px=res.mapped_px,
                         local_mad=res.local_mad,
                     )
-                )
 
-                if res.observation is not None:
-                    current_obs = res.observation
+                    if res.observation is not None:
+                        current_obs = res.observation
+
+                if batch_results:
+                    records.append(
+                        _StepRecord(
+                            step=step_idx,
+                            tool_call_id=batch_tcs[-1].id,
+                            thought=llm_resp.thought,
+                            tool=last_tc_name,
+                            args=last_tc_args,
+                            args_brief=last_tc_brief,
+                            ok=last_tc_ok,
+                            effect_mad=last_tc_mad,
+                            result_full="\n".join(r_txt for _, r_txt in batch_results)[:6500],
+                            jpeg_bytes=turn_start_obs.jpeg_bytes,
+                            call_sig=last_tc_sig,
+                            output_hash=last_tc_hash,
+                            mapped_px=last_tc_px,
+                            local_mad=last_tc_local_mad,
+                            batch_calls=assistant_tool_calls,
+                            batch_results=batch_results,
+                        )
+                    )
+
+                if turn_finished_run:
+                    break
+                if turn_preempted:
+                    continue
+
+                if turn_had_progress:
+                    no_progress_streak = 0
+                elif turn_all_stagnant:
+                    no_progress_streak += 1
+                    stagnant_steps += 1
 
                 # 6. Progress-driven auto-pause (after reaching threshold, pause instead of killing!)
                 if no_progress_streak >= self.no_progress_pause_threshold:
@@ -955,6 +1128,12 @@ class ComputerUseAgent:
 
         finally:
             self._running = False
+            try:
+                from deskpilot.devices.windows_desktop import release_stuck_modifiers
+
+                await asyncio.to_thread(release_stuck_modifiers)
+            except Exception:
+                pass
             self._emit_agent_step(
                 state="idle",
                 no_progress_streak=0,

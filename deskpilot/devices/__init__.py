@@ -10,7 +10,12 @@ from deskpilot.devices.base import (
     format_uia_brief,
     norm_to_pixel,
 )
-from deskpilot.devices.windows_desktop import WindowsDesktopDriver, run_powershell_utf8
+from deskpilot.devices.windows_desktop import (
+    WindowsDesktopDriver,
+    build_sanitized_child_env,
+    release_stuck_modifiers,
+    run_powershell_utf8,
+)
 
 __all__ = [
     "AppCatalog",
@@ -19,10 +24,12 @@ __all__ = [
     "ObservationFrame",
     "ToolExecResult",
     "WindowsDesktopDriver",
+    "build_sanitized_child_env",
     "compute_frame_mad",
     "compute_roi_mad",
     "format_uia_brief",
     "launch_target_nonblocking",
     "norm_to_pixel",
+    "release_stuck_modifiers",
     "run_powershell_utf8",
 ]

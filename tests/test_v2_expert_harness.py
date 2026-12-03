@@ -44,7 +44,7 @@ from deskpilot.config import (
 from deskpilot.core_bridge import CaptureResult, TakeoverState, UIASnapshot, UIElement, WindowEntry
 from deskpilot.devices.app_catalog import AppCatalog, AppEntry
 from deskpilot.devices.base import ObservationFrame, ToolExecResult, compute_frame_mad, compute_roi_mad, norm_to_pixel
-from deskpilot.devices.windows_desktop import WindowsDesktopDriver
+from deskpilot.devices.windows_desktop import WindowsDesktopDriver, run_powershell_utf8
 from deskpilot.gateway_feishu import FeishuGateway
 from deskpilot.guardrails import detect_human_handoff_gate
 from deskpilot.harness.agent_loop import ComputerUseAgent
@@ -203,7 +203,7 @@ async def test_gate1_device_driver_and_coordinates() -> None:
     sched = DesktopSeatScheduler(core)  # type: ignore[arg-type]
     driver = WindowsDesktopDriver(core, sched, settle_delay_s=0.0, ps_runner_fn=lambda cmd, t: (0, f"ran:{cmd}", ""))  # type: ignore[arg-type]
 
-    assert len(driver.tool_schemas()) == 12
+    assert len(driver.tool_schemas()) == 13
     obs_res = await driver.execute_tool("observe_screen", {"scope": "window", "target_hint": "DemoApp"})
     assert obs_res.ok and obs_res.observation is not None and obs_res.observation.hwnd == 77
     assert ("focus", 77) in ops
@@ -257,7 +257,39 @@ async def test_gate1_device_driver_and_coordinates() -> None:
         ss_res = await driver.execute_tool("save_screenshot", {"path": str(shot_png), "scope": "full"})
         assert ss_res.ok and shot_png.is_file() and shot_png.stat().st_size > 100 and str(shot_png) in ss_res.deliverables
 
-    print("[Gate 1] DeviceDriver 0..1000 mapping, effect_mad, read_text_file, MSIX, save_screenshot & 12 atomic tools -> PASS")
+        # Verify crop_zoom produces non-empty cropped JPEG bytes
+        cz_res = await driver.execute_tool("crop_zoom", {"x1": 200, "y1": 200, "x2": 600, "y2": 600})
+        assert cz_res.ok and isinstance(cz_res.data.get("crop_jpeg_bytes"), bytes) and len(cz_res.data["crop_jpeg_bytes"]) > 100
+
+    # Verify child PowerShell env strips DEEPSEEK_API_KEY / OPENAI_API_KEY
+    old_ds = os.environ.get("DEEPSEEK_API_KEY")
+    old_oa = os.environ.get("OPENAI_API_KEY")
+    os.environ["DEEPSEEK_API_KEY"] = "sk-ds-should-never-leak"
+    os.environ["OPENAI_API_KEY"] = "sk-oa-should-never-leak"
+    try:
+        rc_env, out_env, _ = run_powershell_utf8("Write-Output ($env:DEEPSEEK_API_KEY + '|' + $env:OPENAI_API_KEY)")
+        assert rc_env == 0 and out_env.strip() == "|", f"Child PS leaked secrets: {out_env!r}"
+    finally:
+        if old_ds is None:
+            os.environ.pop("DEEPSEEK_API_KEY", None)
+        else:
+            os.environ["DEEPSEEK_API_KEY"] = old_ds
+        if old_oa is None:
+            os.environ.pop("OPENAI_API_KEY", None)
+        else:
+            os.environ["OPENAI_API_KEY"] = old_oa
+
+    # Verify find_window_strict avoids DeskPilot self control center when searching "DeskPilot 阶段总结"
+    collision_wins = [
+        WindowEntry(1, "DeskPilot 桌面控制中心", 10, (0, 0, 1200, 800), False, False),
+        WindowEntry(2, "DeskPilot 阶段总结 - Notion", 20, (0, 0, 1400, 900), False, True),
+    ]
+    hit_notion = driver.find_window_strict(collision_wins, "DeskPilot 阶段总结")
+    assert hit_notion is not None and hit_notion.hwnd == 2, f"Expected Notion hwnd=2, got {hit_notion}"
+    hit_self = driver.find_window_strict(collision_wins, "DeskPilot")
+    assert hit_self is not None and hit_self.hwnd == 1, f"Explicit 'DeskPilot' should still match hwnd=1, got {hit_self}"
+
+    print("[Gate 1] DeviceDriver 0..1000, ROI MAD, crop_zoom, child env isolation, self-window guard & 13 tools -> PASS")
 
 
 # =============================================================================
@@ -756,6 +788,94 @@ async def test_gate3_agent_loop_escalation_steering_and_trace() -> None:
                 assert res_pre.steering_count == 1 and "改加一条总结" in preempt_prompts[-1]
             finally:
                 unsub_watch()
+
+            # 3g. In-flight 0.05s LLM cancellation (`await_active`): 5s blocked LLM interrupted in < 0.5s!
+            import time as _time
+
+            class _Blocking5sLLM:
+                def __init__(self) -> None:
+                    self.calls = 0
+                    self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+                async def _create(self, **kwargs: Any) -> Any:
+                    self.calls += 1
+                    if self.calls == 1:
+                        await asyncio.sleep(5.0)
+                    tc = SimpleNamespace(id="fin_fast", function=SimpleNamespace(name="finish", arguments=json.dumps({"summary": "瞬时转向完成"})))
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5))
+
+            # 3g-1: request_stop() interrupts 5s LLM in < 0.5s
+            agent_fast_stop = ComputerUseAgent(
+                driver,
+                HarnessLLMClient(cfg.deepseek, client=_Blocking5sLLM(), event_bus=bus),
+                mw,
+                gateway=gw,
+                event_bus=bus,
+                deliverables_root=td_path / "deliverables",
+                logs_root=td_path / "logs",
+            )
+            t0_stop = _time.perf_counter()
+            tk_stop = asyncio.create_task(agent_fast_stop.run("5秒阻塞测试-停止", owner_id="ou_v2"))
+            await asyncio.sleep(0.08)
+            agent_fast_stop.request_stop()
+            res_fast_stop = await asyncio.wait_for(tk_stop, timeout=1.5)
+            dt_stop = _time.perf_counter() - t0_stop
+            assert res_fast_stop.status == "cancelled" and dt_stop < 0.5, f"Expected <0.5s stop interrupt, got {dt_stop:.3f}s"
+
+            # 3g-2: inject_steering() interrupts 5s LLM in < 0.5s and pivots immediately
+            agent_fast_steer = ComputerUseAgent(
+                driver,
+                HarnessLLMClient(cfg.deepseek, client=_Blocking5sLLM(), event_bus=bus),
+                mw,
+                gateway=gw,
+                event_bus=bus,
+                deliverables_root=td_path / "deliverables",
+                logs_root=td_path / "logs",
+            )
+            t0_steer = _time.perf_counter()
+            tk_steer = asyncio.create_task(agent_fast_steer.run("5秒阻塞测试-纠偏", owner_id="ou_v2"))
+            await asyncio.sleep(0.08)
+            agent_fast_steer.inject_steering("立刻转向直接完成")
+            res_fast_steer = await asyncio.wait_for(tk_steer, timeout=1.5)
+            dt_steer = _time.perf_counter() - t0_steer
+            assert res_fast_steer.ok and res_fast_steer.steering_count == 1 and dt_steer < 0.5, f"Expected <0.5s steering interrupt, got {dt_steer:.3f}s"
+
+            # 3h. Single-turn multi-tool batch (2 calls: run_shell + crop_zoom) -> exact 1:1 tool_call_id pairing + crop image fed next turn!
+            batch_next_msgs: list[list[dict[str, Any]]] = []
+
+            class _BatchCropLLM:
+                def __init__(self) -> None:
+                    self.n = 0
+                    self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+                async def _create(self, **kwargs: Any) -> Any:
+                    self.n += 1
+                    batch_next_msgs.append(kwargs["messages"])
+                    if self.n == 1:
+                        tc1 = SimpleNamespace(id="batch_1", function=SimpleNamespace(name="run_shell", arguments=json.dumps({"command": "echo stepA"})))
+                        tc2 = SimpleNamespace(id="batch_2", function=SimpleNamespace(name="crop_zoom", arguments=json.dumps({"x1": 200, "y1": 200, "x2": 600, "y2": 600})))
+                        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="同回合连发两步", tool_calls=[tc1, tc2]))], usage=SimpleNamespace(prompt_tokens=30, completion_tokens=15))
+                    tc_fin = SimpleNamespace(id="batch_fin", function=SimpleNamespace(name="finish", arguments=json.dumps({"summary": "批处理与放大镜验证完成"})))
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="done", tool_calls=[tc_fin]))], usage=SimpleNamespace(prompt_tokens=30, completion_tokens=10))
+
+            agent_batch = ComputerUseAgent(
+                driver,
+                HarnessLLMClient(cfg.deepseek, client=_BatchCropLLM(), event_bus=bus),
+                mw,
+                gateway=gw,
+                event_bus=bus,
+                deliverables_root=td_path / "deliverables",
+                logs_root=td_path / "logs",
+            )
+            res_batch = await agent_batch.run("测试单回合批处理与crop_zoom", owner_id="ou_v2")
+            assert res_batch.ok and len(batch_next_msgs) == 2
+            m2 = batch_next_msgs[1]
+            asst_msg = next(m for m in m2 if m.get("role") == "assistant")
+            tool_msgs = [m for m in m2 if m.get("role") == "tool"]
+            assert [tc["id"] for tc in asst_msg["tool_calls"]] == ["batch_1", "batch_2"]
+            assert [tm["tool_call_id"] for tm in tool_msgs] == ["batch_1", "batch_2"]
+            last_user_txt = json.dumps(m2[-1]["content"], ensure_ascii=False)
+            assert "crop_zoom" in last_user_txt and last_user_txt.count("image_url") >= 3
         finally:
             driver.execute_tool = orig_exec  # type: ignore[method-assign]
 
