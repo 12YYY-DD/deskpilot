@@ -19,6 +19,7 @@ flowchart LR
     V20A2 --> V20A3["v2.0.0-alpha (Phase 8A.3 终验)<br/>三档权限 + MSIX秒开 + local_mad<br/>Notion中途改单 26步闭环 PASS"]
     V20A3 --> V201["v2.0.1-cua-turbo (Phase 8A.4)<br/>仿 OpenAI CUA: 0.05s秒断LLM<br/>多动作批处理 + crop_zoom + 防卡键"]
     V201 --> V202["v2.0.2-harness-hardened<br/>5类TDD边界加固: 交付契约 + JSON防吞<br/>批处理熔断 + LLM瞬态重试"]
+    V202 --> V203["v2.0.3-drift-guard<br/>证据先行替身TDD铁律 + 点击前窗口漂移0点击拦截"]
 ```
 
 ---
@@ -262,7 +263,27 @@ flowchart LR
   3. **批处理失败即刻熔断 (`agent_loop.py`)**：同批次任一工具解析失败、`finish` 被拒或 `not res.ok`，立刻熔断后续动作并补齐剩余 `tool_call_id`；
   4. **瞬态重试 (`llm_client.py`)**：`_create_with_retry()` 默认最多 2 次指数退避重试超时/连接/429/5xx，400/401/403 立即抛出，`CancelledError` 立即透传保持 `await_active` 秒断。
 - **量化成果**：
-  - TDD `3i`–`3o` 全套失败案例先复现旧缺陷再全部转绿，全量 6 套 26 项门禁 **100% PASS**，0 密钥/构建产物入库，后端 **`0 MB`** 显存，为 **Phase 8B（自我体系与经验库反思）** 奠定零污染的可靠执行底座。
+  - TDD `3i`–`3o` 全套失败案例先复现旧缺陷再全部转绿，全量 6 套 26 项门禁 **100% PASS**，0 密钥/构建产物入库，后端 **`0 MB`** 显存。
+
+---
+
+## Round 12 | `v2.0.3-drift-guard`：确立「证据先行 + 替身必然复现」工作流铁律与窗口漂移防盲点加固
+
+- **时间**：2026-12-03 15:53 至 16:40
+- **Git 里程碑**：工作流铁律固化 `97941b1`（`main`）；特性分支 `fix/v2-window-drift-guard` 提交 `6db10fa`（准备 `--no-ff` 合并 `main` 并发布 Tag `v2.0.3-drift-guard`）
+- **核心技术栈**：
+  - 离线替身 Fault-Injection TDD（`_DriftMockCore` 纯内存模拟窗口切换与模态弹窗，0 真实 API、0 真实桌面点击）、`ObservationFrame` 截屏前台指纹（`foreground_hwnd` / `foreground_title`）、坐席锁内点击前实时前景句柄核验 + 锁外全屏画面刷新与批处理熔断、`verify_before_commit_async` `expected_title_substr` 防漂移补齐。
+- **本轮针对的真实风险（严格先查源码证据 -> 再用替身红灯复现）**：
+  1. **工作流制度化需求**：无真机日志场景下发现潜在边界漏洞时，严禁凭函数名猜或直接改生产代码；必须将「先找源码证据（区分已复现与读代码推测）-> 离线替身必然复现红灯 -> 再决定通用改法并转绿沉淀」固化为团队永久铁律；
+  2. **截图到点击间的前台窗口漂移盲点（Stale-Observation Blind Click）**：源码逐行追踪证实，`observe_screen(scope="full")` 未记录前台 `hwnd`、`execute_tool("mouse_click")` 硬编码 `expected_hwnd=0` 零检查直接 `core.click(px, py)`，且红灯审批后的 `verify_before_commit_async` 仅传 `original_window_title` 导致 3 个标题/按钮校验分支全部跳过；旧代码跑离线替身 `3p` 当场复现红灯 `got core.clicks=[(500, 500, 'left')]`。
+- **架构决策与解决方案**：
+  1. **工作流铁律全仓库落盘 (`97941b1`)**：将四步 Fault-Injection TDD 规范写入 `docs/WORKFLOW.md`、`AGENTS.md` 与 `交接/IMPLEMENTATION_PLAYBOOK.md`；
+  2. **设备层点击前实时前台漂移拦截 (`6db10fa`)**：
+     - `ObservationFrame` 记录截屏瞬间真实 `foreground_hwnd` / `foreground_title`；
+     - `mouse_click`、`mouse_drag`、带坐标 `(x, y)` 的 `keyboard_input` 在进入 `acquire_desktop_seat` 后、下发鼠标前实时比对当前前台 `hwnd`；若切到 B 窗口或弹出新模态对话框则 **0 点击中止**，退锁后立即刷新最新全屏画面返回 `ok=False` 触发批处理熔断交回模型重算；
+  3. **红灯后置校验补齐 (`6db10fa`)**：`guardrail_middleware.py` 调用 `verify_before_commit_async` 补传 `expected_title_substr=obs.window_title`（非 `"桌面全屏"` 时）。
+- **量化成果**：
+  - 离线替身 `3p`（A->B 切窗、A 弹新对话框、A 未漂移正例）严格先红灯复现再全部转绿（漂移时 `len(core.clicks) == 0`），全量 6 套 26 项门禁 **100% PASS**，`SECURITY_OK`，后端 **`0 MB`** GPU 显存。
 
 ---
 
