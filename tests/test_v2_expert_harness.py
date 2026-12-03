@@ -43,7 +43,7 @@ from deskpilot.config import (
 )
 from deskpilot.core_bridge import CaptureResult, TakeoverState, UIASnapshot, UIElement, WindowEntry
 from deskpilot.devices.app_catalog import AppCatalog, AppEntry
-from deskpilot.devices.base import ObservationFrame, compute_frame_mad, norm_to_pixel
+from deskpilot.devices.base import ObservationFrame, ToolExecResult, compute_frame_mad, compute_roi_mad, norm_to_pixel
 from deskpilot.devices.windows_desktop import WindowsDesktopDriver
 from deskpilot.gateway_feishu import FeishuGateway
 from deskpilot.guardrails import detect_human_handoff_gate
@@ -134,6 +134,20 @@ async def test_gate1_device_driver_and_coordinates() -> None:
     jpg_b = _make_jpeg((235, 235, 235))
     assert compute_frame_mad(jpg_a, jpg_a) == 0.0
     assert compute_frame_mad(jpg_a, jpg_b) > 150.0
+
+    # Verify compute_roi_mad detects local 24x24 cursor/edit change even when full-screen MAD < 0.2
+    img_base = Image.new("RGB", (1920, 1080), (24, 24, 24))
+    img_patch = img_base.copy()
+    for yy in range(528, 552):
+        for xx in range(948, 972):
+            img_patch.putpixel((xx, yy), (250, 250, 250))
+    b_buf, p_buf = io.BytesIO(), io.BytesIO()
+    img_base.save(b_buf, format="JPEG", quality=90)
+    img_patch.save(p_buf, format="JPEG", quality=90)
+    full_m = compute_frame_mad(b_buf.getvalue(), p_buf.getvalue())
+    f_1080 = ObservationFrame(b_buf.getvalue(), 1920, 1080, 0, 0, "full", 0, "桌面")
+    roi_m = compute_roi_mad(b_buf.getvalue(), p_buf.getvalue(), 960, 540, f_1080)
+    assert full_m < 0.2 and roi_m > 2.0, f"Expected full_mad<0.2 & roi_mad>2.0, got full={full_m:.3f}, roi={roi_m:.3f}"
 
     # Fullscreen & offset window 0..1000 -> pixel mapping
     f_full = ObservationFrame(jpg_a, 1920, 1080, 0, 0, "full", 0, "桌面")
@@ -419,9 +433,10 @@ async def test_gate3_agent_loop_escalation_steering_and_trace() -> None:
 
             def click(self, x: int, y: int, button: str = "left") -> None:
                 self.clicks += 1
-                # First 2 clicks produce 0 MAD (stagnant); 3rd click breaks stagnation!
-                if self.clicks >= 3:
-                    self.cur_jpg = jpg_moved
+                self.cur_jpg = jpg_moved
+
+            def scroll(self, delta: int, x: int | None = None, y: int | None = None) -> None:
+                pass
 
         long_stdout = ("A" * 3200) + "_MARKER_END_3200"
         core = _LoopCore()
@@ -473,11 +488,11 @@ async def test_gate3_agent_loop_escalation_steering_and_trace() -> None:
                 seen_steering_prompts.append(full_text)
 
                 if self.step == 1:
-                    tc = SimpleNamespace(id="c1", function=SimpleNamespace(name="mouse_click", arguments=json.dumps({"x": 400, "y": 400, "target_desc": "按钮A"})))
-                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="尝试点击A", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=100, completion_tokens=20))
+                    tc = SimpleNamespace(id="c1", function=SimpleNamespace(name="mouse_scroll", arguments=json.dumps({"x": 400, "y": 400, "delta": -300})))
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="尝试滚轮A", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=100, completion_tokens=20))
                 if self.step == 2:
-                    tc = SimpleNamespace(id="c2", function=SimpleNamespace(name="mouse_click", arguments=json.dumps({"x": 410, "y": 410, "target_desc": "按钮A重试"})))
-                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="再点一次A", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=110, completion_tokens=20))
+                    tc = SimpleNamespace(id="c2", function=SimpleNamespace(name="mouse_scroll", arguments=json.dumps({"x": 410, "y": 410, "delta": -400})))
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="再滚一次", tool_calls=[tc]))], usage=SimpleNamespace(prompt_tokens=110, completion_tokens=20))
                 if self.step == 3:
                     # Stagnant 2 steps -> MUST be escalated to pro! Break stagnation with click, then run_shell in step 4
                     tc = SimpleNamespace(id="c3", function=SimpleNamespace(name="mouse_click", arguments=json.dumps({"x": 700, "y": 500, "target_desc": "换入口B"})))
@@ -521,14 +536,38 @@ async def test_gate3_agent_loop_escalation_steering_and_trace() -> None:
         assert res.deliverables == [deliv_file]
         assert any(m["msg_type"] == "file" for m in fake_api.sent_messages), "Verified deliverable MUST be sent to Feishu!"
 
-        # Verify 4D diagnostic trace files
+        # Verify 4D diagnostic trace files (click happens on step 3 -> step_03_click.jpg)
         assert res.trace_dir is not None
         assert (res.trace_dir / "trace.jsonl").is_file()
         assert (res.trace_dir / "summary.json").is_file()
         assert (res.trace_dir / "step_01.jpg").is_file()
-        assert (res.trace_dir / "step_01_click.jpg").is_file()
+        assert (res.trace_dir / "step_03_click.jpg").is_file()
         summary = json.loads((res.trace_dir / "summary.json").read_text(encoding="utf-8"))
         assert summary["flash_calls"] == 3 and summary["pro_calls"] == 2 and summary["steering_count"] == 1
+
+        # 3f. Precision progress detection: cursor click (full mad=0.02, local_mad=1.8) -> Ctrl+End (mad=0.02)
+        #     MUST NOT trigger stagnant; consecutive dead blank clicks (mad=0.01, local_mad=0.01) MUST trigger stagnant!
+        from deskpilot.harness.agent_loop import _StepRecord
+
+        r_clk_ok = ToolExecResult(ok=True, summary="click", effect_mad=0.02, local_mad=1.8, mapped_px=(500, 500))
+        stag_clk, _ = agent._is_no_progress(
+            tool_name="mouse_click", args={"x": 500, "y": 500}, call_sig="mouse_click:1", output_hash="", res=r_clk_ok, prev_record=None
+        )
+        assert not stag_clk, "Click with local_mad=1.8 MUST NOT be marked stagnant!"
+        rec_clk = _StepRecord(1, "id1", "", "mouse_click", {"x": 500, "y": 500}, "", True, 0.02, "click", call_sig="mouse_click:1", mapped_px=(500, 500), local_mad=1.8)
+
+        r_nav = ToolExecResult(ok=True, summary="ctrl+end", effect_mad=0.02)
+        stag_nav, _ = agent._is_no_progress(
+            tool_name="keyboard_hotkey", args={"keys": ["ctrl", "end"]}, call_sig="keyboard_hotkey:ctrl+end", output_hash="", res=r_nav, prev_record=rec_clk
+        )
+        assert not stag_nav, "Non-repeated Ctrl+End navigation MUST NOT be marked stagnant!"
+
+        rec_dead1 = _StepRecord(2, "id2", "", "mouse_click", {"x": 200, "y": 200}, "", True, 0.01, "blank", call_sig="mouse_click:blank1", mapped_px=(200, 200), local_mad=0.01)
+        r_dead2 = ToolExecResult(ok=True, summary="blank2", effect_mad=0.01, local_mad=0.01, mapped_px=(205, 205))
+        stag_dead2, _ = agent._is_no_progress(
+            tool_name="mouse_click", args={"x": 205, "y": 205}, call_sig="mouse_click:blank2", output_hash="", res=r_dead2, prev_record=rec_dead1
+        )
+        assert stag_dead2, "Consecutive dead blank clicks (mad=0.01, local_mad=0.01) MUST be marked stagnant!"
 
         # 3b. Repeated identical run_shell -> stagnant on 2nd call -> pro escalation -> auto-pause at 4 -> steering resumes!
         rep_tiers: list[str] = []

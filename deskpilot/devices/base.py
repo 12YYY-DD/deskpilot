@@ -33,6 +33,7 @@ class ToolExecResult:
     observation: ObservationFrame | None = None
     deliverables: list[str] = field(default_factory=list)
     effect_mad: float | None = None
+    local_mad: float | None = None
     mapped_px: tuple[int, int] | None = None
 
 
@@ -59,6 +60,44 @@ def compute_frame_mad(prev_jpeg: bytes, cur_jpeg: bytes) -> float:
             return float(ImageStat.Stat(diff).mean[0])
     except Exception:
         return 255.0
+
+
+def compute_roi_mad(
+    before_jpeg: bytes,
+    after_jpeg: bytes,
+    px: int,
+    py: int,
+    obs: ObservationFrame,
+    *,
+    box_w: int = 320,
+    box_h: int = 160,
+) -> float:
+    """Compute mean absolute grayscale difference (0..255) inside a local ROI around screen pixel (px, py)."""
+    if not before_jpeg or not after_jpeg:
+        return 0.0
+    try:
+        with Image.open(io.BytesIO(before_jpeg)) as im1, Image.open(io.BytesIO(after_jpeg)) as im2:
+            g1 = im1.convert("L")
+            g2 = im2.convert("L")
+            if g1.size != g2.size:
+                g2 = g2.resize(g1.size, Image.Resampling.BILINEAR)
+            iw, ih = g1.size
+            if iw <= 1 or ih <= 1:
+                return 0.0
+            sx = iw / float(max(1, int(obs.width)))
+            sy = ih / float(max(1, int(obs.height)))
+            lx = int(round((px - int(obs.origin_x)) * sx))
+            ly = int(round((py - int(obs.origin_y)) * sy))
+            hw = max(8, int(round(box_w * sx)) // 2)
+            hh = max(8, int(round(box_h * sy)) // 2)
+            x1 = max(0, min(iw - 1, lx - hw))
+            y1 = max(0, min(ih - 1, ly - hh))
+            x2 = max(x1 + 1, min(iw, lx + hw))
+            y2 = max(y1 + 1, min(ih, ly + hh))
+            diff = ImageChops.difference(g1.crop((x1, y1, x2, y2)), g2.crop((x1, y1, x2, y2)))
+            return float(ImageStat.Stat(diff).mean[0])
+    except Exception:
+        return 0.0
 
 
 def format_uia_brief(elements: Sequence[UIElement], frame: ObservationFrame, limit: int = 40) -> str:

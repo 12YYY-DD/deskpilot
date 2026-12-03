@@ -21,6 +21,7 @@ from deskpilot.devices.base import (
     ObservationFrame,
     ToolExecResult,
     compute_frame_mad,
+    compute_roi_mad,
     format_uia_brief as _format_uia_brief,
     norm_to_pixel,
 )
@@ -30,6 +31,10 @@ logger = logging.getLogger(__name__)
 
 _FORBIDDEN_START_KEYS: frozenset[str] = frozenset({"win", "lwin", "rwin", "meta", "super"})
 _TAIL_PROTECTED_ROLES: frozenset[str] = frozenset({"Edit", "Document", "Button", "ComboBox"})
+_CURSOR_NAV_KEYS: frozenset[str] = frozenset(
+    {"end", "home", "up", "down", "left", "right", "tab", "pageup", "pagedown", "ctrl+end", "ctrl+home"}
+)
+_LOW_MAD_CURSOR_HINT = "（注：放光标或光标移动类操作全屏像素变化天然极小，若已定位请直接调用 keyboard_input 输入）"
 
 
 def run_powershell_utf8(command: str, timeout_s: float = 15.0) -> tuple[int, str, str]:
@@ -435,12 +440,22 @@ class WindowsDesktopDriver(DeviceDriver):
                 else:
                     await asyncio.to_thread(self.core.click, px, py, "right" if btn == "right" else "left")
             new_frame, mad = await self._observe_after_action(prev)
+            local_mad = round(
+                await asyncio.to_thread(compute_roi_mad, prev.jpeg_bytes, new_frame.jpeg_bytes, px, py, prev),
+                2,
+            )
+            low_note = _LOW_MAD_CURSOR_HINT if mad < 0.5 else ""
             return ToolExecResult(
                 ok=True,
-                summary=f"已{btn}点击归一化({args['x']},{args['y']})->像素({px},{py})，画面变化 effect_mad={mad}。\n{_format_uia_brief(new_frame.uia_elements, new_frame, 30)}",
-                data={"button": btn, "px": px, "py": py, "effect_mad": mad},
+                summary=(
+                    f"已{btn}点击归一化({args['x']},{args['y']})->像素({px},{py})，"
+                    f"effect_mad={mad} (local_mad={local_mad}){low_note}。\n"
+                    f"{_format_uia_brief(new_frame.uia_elements, new_frame, 30)}"
+                ),
+                data={"button": btn, "px": px, "py": py, "effect_mad": mad, "local_mad": local_mad},
                 observation=new_frame,
                 effect_mad=mad,
+                local_mad=local_mad,
                 mapped_px=(px, py),
             )
 
@@ -451,12 +466,17 @@ class WindowsDesktopDriver(DeviceDriver):
             async with self.scheduler.acquire_desktop_seat("act-drag", expected_hwnd=0):
                 await asyncio.to_thread(self.core.drag, x1, y1, x2, y2)
             new_frame, mad = await self._observe_after_action(prev)
+            local_mad = round(
+                await asyncio.to_thread(compute_roi_mad, prev.jpeg_bytes, new_frame.jpeg_bytes, x2, y2, prev),
+                2,
+            )
             return ToolExecResult(
                 ok=True,
-                summary=f"已从像素({x1},{y1})拖拽至({x2},{y2})，effect_mad={mad}。",
-                data={"from": [x1, y1], "to": [x2, y2], "effect_mad": mad},
+                summary=f"已从像素({x1},{y1})拖拽至({x2},{y2})，effect_mad={mad} (local_mad={local_mad})。",
+                data={"from": [x1, y1], "to": [x2, y2], "effect_mad": mad, "local_mad": local_mad},
                 observation=new_frame,
                 effect_mad=mad,
+                local_mad=local_mad,
                 mapped_px=(x2, y2),
             )
 
@@ -500,12 +520,28 @@ class WindowsDesktopDriver(DeviceDriver):
                     await asyncio.sleep(0.05)
                     await asyncio.to_thread(self.core.key, "enter")
             new_frame, mad = await self._observe_after_action(prev)
+            local_mad: float | None = None
+            if mapped_px is not None:
+                local_mad = round(
+                    await asyncio.to_thread(
+                        compute_roi_mad, prev.jpeg_bytes, new_frame.jpeg_bytes, mapped_px[0], mapped_px[1], prev
+                    ),
+                    2,
+                )
+            mad_str = f"effect_mad={mad} (local_mad={local_mad})" if local_mad is not None else f"effect_mad={mad}"
             return ToolExecResult(
                 ok=True,
-                summary=f"已完成输入（len={len(text)}, clear_first={clear_first}, press_enter={press_enter}），effect_mad={mad}。",
-                data={"len": len(text), "clear_first": clear_first, "press_enter": press_enter, "effect_mad": mad},
+                summary=f"已完成输入（len={len(text)}, clear_first={clear_first}, press_enter={press_enter}），{mad_str}。",
+                data={
+                    "len": len(text),
+                    "clear_first": clear_first,
+                    "press_enter": press_enter,
+                    "effect_mad": mad,
+                    "local_mad": local_mad,
+                },
                 observation=new_frame,
                 effect_mad=mad,
+                local_mad=local_mad,
                 mapped_px=mapped_px,
             )
 
@@ -555,9 +591,11 @@ class WindowsDesktopDriver(DeviceDriver):
                 else:
                     await asyncio.to_thread(self.core.hotkey, raw_keys, allow_esc=need_esc)
             new_frame, mad = await self._observe_after_action(prev)
+            combo = "+".join(raw_keys)
+            low_note = _LOW_MAD_CURSOR_HINT if (mad < 0.5 and combo in _CURSOR_NAV_KEYS) else ""
             return ToolExecResult(
                 ok=True,
-                summary=f"已发送快捷键 {'+'.join(raw_keys)}，effect_mad={mad}。",
+                summary=f"已发送快捷键 {combo}，effect_mad={mad}{low_note}。",
                 data={"keys": raw_keys, "effect_mad": mad},
                 observation=new_frame,
                 effect_mad=mad,

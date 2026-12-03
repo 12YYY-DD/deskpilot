@@ -6,6 +6,7 @@ from deskpilot.devices.base import (
     ObservationFrame,
     ToolExecResult,
     compute_frame_mad,
+    compute_roi_mad,
     format_uia_brief,
     norm_to_pixel,
 )
@@ -19,6 +20,7 @@ __all__ = [
     "ToolExecResult",
     "WindowsDesktopDriver",
     "compute_frame_mad",
+    "compute_roi_mad",
     "format_uia_brief",
     "launch_target_nonblocking",
     "norm_to_pixel",

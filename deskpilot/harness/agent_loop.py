@@ -45,6 +45,9 @@ CANCEL_COMMANDS: frozenset[str] = frozenset(
 _REPEATED_WARNING = (
     "\n⚠️ 检测到重复相同操作且无新进展，严禁再次重复，请立刻进入下一步或换策略！"
 )
+_CURSOR_NAV_KEYS: frozenset[str] = frozenset(
+    {"end", "home", "up", "down", "left", "right", "tab", "pageup", "pagedown", "ctrl+end", "ctrl+home"}
+)
 
 
 @dataclass(slots=True)
@@ -77,6 +80,8 @@ class _StepRecord:
     jpeg_bytes: bytes = b""
     call_sig: str = ""
     output_hash: str = ""
+    mapped_px: tuple[int, int] | None = None
+    local_mad: float | None = None
 
 
 def _harness_meta_tool_schemas() -> list[dict[str, Any]]:
@@ -299,6 +304,7 @@ class ComputerUseAgent:
         self,
         *,
         tool_name: str,
+        args: dict[str, Any],
         call_sig: str,
         output_hash: str,
         res: ToolExecResult,
@@ -320,8 +326,27 @@ class ComputerUseAgent:
                 repeated = True
         if repeated:
             return True, True
-        if res.effect_mad is not None and res.effect_mad < 0.8:
-            return True, False
+
+        if tool_name == "keyboard_hotkey":
+            combo = "+".join(str(k).strip().lower() for k in (args.get("keys") or []) if str(k).strip())
+            if combo in _CURSOR_NAV_KEYS:
+                return False, False
+            if res.effect_mad is not None and res.effect_mad < 0.5:
+                return True, False
+            return False, False
+
+        if tool_name == "mouse_click":
+            if res.local_mad is not None and res.local_mad >= 0.4:
+                return False, False
+            if prev_record is None or prev_record.tool != "mouse_click":
+                return False, False
+            if (res.effect_mad is not None and res.effect_mad < 0.5) and (res.local_mad or 0.0) < 0.4:
+                return True, False
+            return False, False
+
+        if tool_name in ("mouse_scroll", "mouse_drag", "keyboard_input", "paste_files", "wait"):
+            if res.effect_mad is not None and res.effect_mad < 0.5:
+                return True, False
         return False, False
 
     def _build_system_prompt(
@@ -351,9 +376,10 @@ class ComputerUseAgent:
             "1. 坐标系：所有鼠标工具的 x、y 均为当前观察画面的 0..1000 归一化坐标（左上角 0,0，右下角 1000,1000）。\n"
             "2. 读长文件：读取本地文本/Markdown/JSON/代码文件时优先用 read_text_file(path, offset, max_chars) 分页读取，不要用 run_shell 反复截断重读。\n"
             "3. 判生效与防循环：每次点击/输入都会返回 effect_mad；严禁重复执行完全相同的命令或点击无效坐标。\n"
-            "4. 等待加载：看到「正在进入/加载中」等过渡态时调用 wait(seconds=1.5)，不要急躁乱点。\n"
-            "5. 安全底线：遇到密码输入框、扫码登录、手机确认、图形/滑块验证码或监考界面，立即调用 request_human_handoff。\n"
-            "6. 交付核验：所有需保存/导出的产出文件优先存放在【本轮专属产出目录】内，完成时调用 finish(summary, deliverable_paths=[...])。\n"
+            "4. 编辑器定位与输入：在编辑器/文档追加或写入文字时，优先直接调用 keyboard_input(text=..., x=..., y=...) 一步定位并输入，或在点击/Ctrl+End 定位光标后立即调用 keyboard_input 写入；放光标/移动光标的全屏 effect_mad 天然接近 0，切勿因 effect_mad 很小而反复原地重点击。\n"
+            "5. 等待加载：看到「正在进入/加载中」等过渡态时调用 wait(seconds=1.5)，不要急躁乱点。\n"
+            "6. 安全底线：遇到密码输入框、扫码登录、手机确认、图形/滑块验证码或监考界面，立即调用 request_human_handoff。\n"
+            "7. 交付核验：所有需保存/导出的产出文件优先存放在【本轮专属产出目录】内，完成时调用 finish(summary, deliverable_paths=[...])。\n"
         )
 
     def _build_messages(
@@ -847,6 +873,7 @@ class ComputerUseAgent:
                 prev_rec = records[-1] if records else None
                 stagnant, repeated = self._is_no_progress(
                     tool_name=tname,
+                    args=targs,
                     call_sig=call_sig,
                     output_hash=out_hash,
                     res=res,
@@ -876,6 +903,7 @@ class ComputerUseAgent:
                         "mapped_px": list(res.mapped_px) if res.mapped_px else None,
                         "guardrail_verdict": mv.status,
                         "effect_mad": res.effect_mad,
+                        "local_mad": res.local_mad,
                         "stagnant": stagnant,
                         "steering_injected": fresh_steerings,
                         "elapsed_ms": round((time.perf_counter() - step_t0) * 1000.0, 1),
@@ -896,6 +924,8 @@ class ComputerUseAgent:
                         jpeg_bytes=prev_obs.jpeg_bytes,
                         call_sig=call_sig,
                         output_hash=out_hash,
+                        mapped_px=res.mapped_px,
+                        local_mad=res.local_mad,
                     )
                 )
 
