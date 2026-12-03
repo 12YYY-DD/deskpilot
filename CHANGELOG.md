@@ -18,6 +18,7 @@ flowchart LR
     V20A --> V20A2["v2.0-alpha (Phase 8A.2)<br/>进展驱动状态机 + 真多轮工具<br/>Qt6 思考与单步放行面板"]
     V20A2 --> V20A3["v2.0.0-alpha (Phase 8A.3 终验)<br/>三档权限 + MSIX秒开 + local_mad<br/>Notion中途改单 26步闭环 PASS"]
     V20A3 --> V201["v2.0.1-cua-turbo (Phase 8A.4)<br/>仿 OpenAI CUA: 0.05s秒断LLM<br/>多动作批处理 + crop_zoom + 防卡键"]
+    V201 --> V202["v2.0.2-harness-hardened<br/>5类TDD边界加固: 交付契约 + JSON防吞<br/>批处理熔断 + LLM瞬态重试"]
 ```
 
 ---
@@ -239,7 +240,29 @@ flowchart LR
   2. **单回合多动作批处理 + 第 13 项原子工具 `crop_zoom` (`6626561`)**：单回合支持最多 5 条连续动作，中途被停止/纠偏/拦截自动为未执行 `tc.id` 补齐占位 `role="tool"` 保持协议 100% 合法；`crop_zoom(x1,y1,x2,y2)` 原分辨率裁剪放大后自动附带下轮观察；
   3. **带魔数签名按需放键 + 子进程环境隔离 + 防撞自身窗 (`6626561` + `921b424`)**：`release_stuck_modifiers()` 仅对 `(GetAsyncKeyState(vk) & 0x8000) != 0` 的按下键派发带 `0x41475901` 魔数与 `KEYEVENTF_EXTENDEDKEY` 的抬起事件（无卡键发 0 事件，永不自触发接管锁）；`run_powershell_utf8()` 剥离全部敏感环境变量；`find_window_strict()` 非显式点名时自动排除 `"DeskPilot 桌面控制中心"`。
 - **量化成果**：
-  - 全量 26 项门禁（`--check` + 5 套测试）全部 PASS，13 项设备原子工具完备，0 密钥/构建产物入库，后端严格维持 **`0 MB`** GPU 显存，无缝衔接 **Phase 8B（自我体系与经验库反思）**。
+  - 全量 26 项门禁（`--check` + 5 套测试）全部 PASS，13 项设备原子工具完备，0 密钥/构建产物入库，后端严格维持 **`0 MB`** GPU 显存。
+
+---
+
+## Round 11 | `v2.0.2-harness-hardened`：Phase 8B 前 5 类 TDD 边界故障加固
+
+- **时间**：2026-12-03 15:30 至 15:48
+- **Git 里程碑**：基线 `v2.0.1-cua-turbo`（`cb97e81`，已合入 `main` 并推送 GitHub）；特性分支 `fix/v2-harness-hardening` 提交 `795e58f`（准备 `--no-ff` 合并 `main` 并发布 Tag `v2.0.2-harness-hardened`）
+- **核心技术栈**：
+  - TDD 失败案例驱动加固（`Red -> Fix -> Green`）、双条件交付意图推断 `_goal_expects_deliverables()` 与磁盘实况交叉核验、强类型 `LLMToolCall.parse_error` 拦截、单回合批处理失败熔断（`set -e` 语义 + 1:1 `tool_call_id` 占位配对）、`_create_with_retry()` 有界指数退避瞬态重试。
+- **本轮针对的 5 类隐蔽边界漏洞（防止未来 Phase 8B 录进假成功经验与污染轨迹）**：
+  1. **虚报不存在文件或 0 字节空文件**：模型调用 `finish(deliverable_paths=["不存在.md"])` 或落盘 0 字节空文件、或错传单字符串路径时，旧代码静默跳过直接报 `finished`；
+  2. **必交文件任务传空列表 `deliverable_paths=[]` 溜过校验**：用户明确要求保存/导出/截图发我，模型却传 `[]`，旧代码因不感知任务交付契约而直接放行；
+  3. **工具参数 JSON 截断被静默吞成 `{}`**：`llm_client.py` 遇 `JSONDecodeError` 回退 `{}`，曾造成真机 `keyboard_input {}` 假成功，甚至可能让畸形 `finish` 绕过交付校验；
+  4. **多动作批处理前序失败仍盲目续跑**：同批次 `[run_shell(失败), finish()]` 遇到第 1 条报错仍可能继续执行后续动作；
+  5. **LLM 单次网络抖动导致整单崩溃**：跑了 20 步的任务遇一次 `TimeoutError`/`429`/`502` 即全盘作废。
+- **架构决策与解决方案**：
+  1. **交付契约校验 (`agent_loop.py`)**：新增 `_goal_expects_deliverables(goal, steerings)`（需同时命中保存/导出/发我动词与文件/截图/报告/扩展名名词，只读文件/查时间/纯文字及最新 steering 取消交付均 0 误伤）+ `require_deliverables` 显式参数；拦截不存在路径、0 字节文件与漏填必交文件，并区分「产出目录为空」与「已产出文件忘了填入路径」明确写回 `role="tool"` 让模型自修；
+  2. **非法 JSON 零容忍 (`llm_client.py` + `agent_loop.py`)**：`LLMToolCall.parse_error` 捕获所有 `JSONDecodeError` 与非 `dict` 参数，执行任何工具前强制拦截并要求模型重发合法 JSON；
+  3. **批处理失败即刻熔断 (`agent_loop.py`)**：同批次任一工具解析失败、`finish` 被拒或 `not res.ok`，立刻熔断后续动作并补齐剩余 `tool_call_id`；
+  4. **瞬态重试 (`llm_client.py`)**：`_create_with_retry()` 默认最多 2 次指数退避重试超时/连接/429/5xx，400/401/403 立即抛出，`CancelledError` 立即透传保持 `await_active` 秒断。
+- **量化成果**：
+  - TDD `3i`–`3o` 全套失败案例先复现旧缺陷再全部转绿，全量 6 套 26 项门禁 **100% PASS**，0 密钥/构建产物入库，后端 **`0 MB`** 显存，为 **Phase 8B（自我体系与经验库反思）** 奠定零污染的可靠执行底座。
 
 ---
 
