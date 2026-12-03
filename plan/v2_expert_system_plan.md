@@ -1,7 +1,7 @@
 # DeskPilot v2.0 架构演进计划：面向电子设备的通用专家系统
 
-> **文档状态**：`Phase 8A 已通过 5 轮真机诊断终验（准备合并 main 发布 v2.0.0-alpha）；下一步：Phase 8A.4（仿 OpenAI CUA 架构升级）-> Phase 8B（自我体系与经验库反思）`
-> **最后更新**：2026-12-03（基于 `feat/v2-expert-harness` `3fc5c80` 实测通过版）
+> **文档状态**：`Phase 8A (v2.0.0-alpha) 已发布并推送 GitHub；Phase 8A.4 (v2.0.1-cua-turbo) 已完成审计待合入 main；下一步立即启动 Phase 8B（自我体系：经验库反思 + 脱敏轨迹/DPO 飞轮）`
+> **最后更新**：2026-12-03（基于 `feat/v2-cua-turbo` `921b424`）
 > **归属目录**：`E:\deskpilot\plan\`（遵循 `docs/WORKFLOW.md`：所有计划文档统一存放于仓库 `plan/` 并随推进持续更新，绝不写入 C 盘）
 
 > **北极星目标**：以极简、高可靠的 **Computer-Use Harness** 为依托，向上长出具备感知、反思与经验积累能力的**「自我体系（Self-System）」**，向下抽象出可扩展的**「控制物件体系（Device & Object Control System）」**，让 DeskPilot 像真人一样自然操作任意软件与电子设备，并在日常使用中自动沉淀经验、最终反哺微调属于自己的专属视觉小模型（`A -> B -> C` 数据飞轮）。
@@ -110,9 +110,9 @@ flowchart TB
 | 阶段 | 状态 | 目标与交付物 | 验收靶子 |
 | --- | --- | --- | --- |
 | **Step 0 (`cf91be6`)** | `[x] 已完成` | Win11 深色托盘白底 `Fusion` 修复 + 仓库内五分区文档治理规范 | 托盘清晰白底深字，0 项 C 盘文档 |
-| **Phase 8A (`v2.0.0-alpha`)** | `[x] 真机终验 PASS，待合入 main` | 退役 v1 规则机（`-11,659` 行），上线 `devices/` (12 工具 + MSIX + `local_mad`) + `harness/` (真多轮、进展驱动、三档权限、Live Steering 抢占) + Qt6 单步与权限面板 | **已达成**：零适配器 Notion 任务 26 步完成、1 步秒开、中途改要求成功写入并交付真实产物（`run_20261203_135413_96e2da`） |
-| **Phase 8A.4 (`v2.0.1-cua-turbo`)** | `[ ] 下一立即启动` | 吸收 OpenAI CUA 精华：`await_active` 0.05s 飞行中秒断 LLM + 单回合多动作连发 / `crop_zoom` 放大镜（+ 可选受控 `exec_desktop_py`）+ `release_stuck_modifiers` + 子进程凭据隔离 + `save_screenshot` 避开自身窗口 | 思考期发纠偏/停止 `< 0.2s` 响应；连贯编辑步数再砍半；0 卡键 |
-| **Phase 8B (`v2.1.0-self-system`)** | `[ ] 紧接 8A.4` | 上线 `self_system/skill_memory.py` + `trajectory_recorder.py` + Qt6 经验库/轨迹采集开关 | 陌生软件纠偏 1 次自动沉淀 Skill，二次零纠偏一次通过，产出标准 SFT + DPO 数据 |
+| **Phase 8A (`v2.0.0-alpha`)** | `[x] 已合入 main 并推送 (7f1a2f7)` | 退役 v1 规则机（`-11,659` 行），上线 `devices/` (12 工具 + MSIX + `local_mad`) + `harness/` (真多轮、进展驱动、三档权限、Live Steering 抢占) + Qt6 单步与权限面板 | **已达成**：零适配器 Notion 任务 26 步完成、1 步秒开、中途改要求成功写入并交付真实产物（`run_20261203_135413_96e2da`） |
+| **Phase 8A.4 (`v2.0.1-cua-turbo`)** | `[x] 审计 PASS，待合入 main (921b424)` | 吸收 OpenAI CUA 精华：`await_active` `<0.1s` 飞行中秒断 LLM + 单回合多动作批处理（最多 5 条 + 1:1 配对）+ 第 13 工具 `crop_zoom` 放大镜 + 魔数签名 `release_stuck_modifiers` + 子进程凭据剥离 + `find_window_strict` 防撞自身窗 | 5s 阻塞 LLM `<0.5s` 秒断停止/转向；单回合多动作严格配对；无卡键 0 事件且绝不自触发接管锁 |
+| **Phase 8B (`v2.1.0-self-system`)** | `[~] 下一立即启动` | 上线 `self_system/skill_memory.py` + `trajectory_recorder.py` + Qt6 经验库/轨迹采集开关 | 陌生软件纠偏 1 次自动沉淀 Skill，二次零纠偏一次通过，产出标准 SFT + DPO 数据 |
 | **Phase 9 (`v2.2.0-own-model`)** | `[ ] 远期` | 用积累的 300-1,000 条个人脱敏轨迹 + DPO 对微调 `UI-TARS-1.5-7B` / `Qwen2.5-VL-7B`，并扩展第二控制物件（安卓 ADB / 浏览器 CDP） | 自训模型无缝接入（云端 0 MB 或本地按需释放显存） |
 
 ---
