@@ -12,7 +12,9 @@
 > 5. **阶段完工文档同步与 Git 版本铁律**：
 >    - **每完成一个完整阶段并验收通过后，必须同步更新 `plan/`、`交接/IMPLEMENTATION_PLAYBOOK.md`、`docs/ARCHITECTURE.md`、`CHANGELOG.md` 与 `README.md`（严守 Gate 4 词条保护）**；
 >    - 新功能统一在特性分支（`feat/*` / `fix/*`）开发，通过全量门禁、架构师复核与真机验证后再 `--no-ff` 合并回 `main`、打里程碑 Tag 并推送至 `git@github.com:12YYY-DD/deskpilot.git`（推送前必查 `git ls-files` 确保 0 密钥、0 构建产物）。
-> 6. **全局共同红线**：
+> 6. **无日志场景「证据先行 + 替身必然复现」铁律（详规见 `docs/WORKFLOW.md` 第三节）**：
+>    - 遇到没有真机日志但可复现的潜在边界错误（如前台切窗/新弹窗漂移、虚报/漏交文件、畸形 JSON、批处理熔断等），严禁直接改生产代码；必须先逐行找源码证据（区分「已通过测试复现」与「读代码推测，尚未复现」），再用离线替身（模拟窗口/鼠标/模型）把偶发错误变成 100% 必然并纳入测试套件，先在旧代码上跑出红灯确认复现，再决定通用改法并转绿沉淀为永久回归用例。
+> 7. **全局共同红线**：
 >    - **后端零显存常驻（`0 MB` GPU VRAM）**：后端严禁引入 PyTorch/CUDA，原生截屏默认零显存 GDI，确保 RTX 4060 Laptop 8GB 显存 100% 留给游戏；
 >    - **零密钥泄露**：严禁读取打印或暴露私有 `E:\deskpilot\config.toml` 中的 `app_id`、`app_secret`、`api_key`、`owner_open_id`；
 >    - **安全合规红线**：默认 `strict` 模式下严禁削弱 `HUMAN_HANDOFF_GATE`（0 点击停机）与 `RED_LIGHT`（红框审批 + `verify_before_commit_async`）；`full_access` 模式下必须始终保持物理真人键鼠 `<0.1ms` 接管锁生效；
@@ -24,7 +26,7 @@
 
 ### 1. 已实测锁定的工具链与仓库常量
 - **项目工作区根目录**：`E:\deskpilot`
-- **Git 远端仓库**：`git@github.com:12YYY-DD/deskpilot.git`（已发布标签 `v0.5.1-core`、`v0.6.0-desktop-app`、`v0.7.0-ipc-backend`、`v0.8.0-qt6-desktop`、`v0.8.1-live-steer`，即将发布 `v2.0.0-alpha`）
+- **Git 远端仓库**：`git@github.com:12YYY-DD/deskpilot.git`（已发布标签 `v0.5.1-core`、`v0.6.0-desktop-app`、`v0.7.0-ipc-backend`、`v0.8.0-qt6-desktop`、`v0.8.1-live-steer`、`v2.0.0-alpha`、`v2.0.1-cua-turbo`、`v2.0.2-harness-hardened`）
 - **C++20 编译器（MinGW-w64 GCC 13.1）**：`D:\QT\Tools\mingw1310_64\bin\g++.exe`
 - **Qt 6.9.3 工具链（Widgets/WebSockets/Svg + windeployqt）**：`D:\QT\6.9.3\mingw_64`
 - **CMake / Ninja**：`D:\QT\Tools\CMake_64\bin\cmake.exe`、`D:\QT\Tools\Ninja\ninja.exe`
