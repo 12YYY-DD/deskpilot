@@ -1276,6 +1276,124 @@ async def test_gate3_agent_loop_escalation_steering_and_trace() -> None:
         finally:
             driver.execute_tool = orig_exec  # type: ignore[method-assign]
 
+        # 3p. Window drift guard (offline _DriftMockCore, 0 real clicks / 0 real API calls)
+        class _DriftMockCore:
+            def __init__(self, initial_windows: list[WindowEntry]) -> None:
+                self._windows: list[WindowEntry] = list(initial_windows)
+                self.clicks: list[tuple[Any, ...]] = []
+                self._jpeg_a = _make_jpeg((240, 240, 240))
+                self._jpeg_b = _make_jpeg((60, 120, 200))
+
+            def set_windows(self, windows: list[WindowEntry]) -> None:
+                self._windows = list(windows)
+
+            def is_human_takeover(self) -> TakeoverState:
+                return TakeoverState(takeover=False, idle_ms=0, last_reason="none")
+
+            def list_windows(self) -> list[WindowEntry]:
+                return list(self._windows)
+
+            def focus_window(self, hwnd: int) -> bool:
+                return True
+
+            def capture_screen(self, hwnd: int = 0, rect: Any = None, fmt: str = "jpeg", quality: int = 82) -> Any:
+                fg = next((w for w in self._windows if w.foreground), None)
+                jpg = self._jpeg_a if (fg is None or fg.hwnd == 101) else self._jpeg_b
+                return SimpleNamespace(data=jpg, width=1000, height=1000, origin_x=0, origin_y=0)
+
+            def uia_snapshot(self, hwnd: int = 0, max_nodes: int = 120) -> Any:
+                fg = next((w for w in self._windows if w.foreground), None)
+                return SimpleNamespace(window_title=(fg.title if fg else "桌面全屏"), elements=[])
+
+            def click(self, px: int, py: int, button: str = "left") -> None:
+                self.clicks.append((px, py, button))
+
+            def double_click(self, px: int, py: int) -> None:
+                self.clicks.append((px, py, "double"))
+
+            def drag(self, x1: int, y1: int, x2: int, y2: int) -> None:
+                self.clicks.append(("drag", x1, y1, x2, y2))
+
+        win_a = WindowEntry(hwnd=101, pid=1001, title="窗口A - 笔记", rect=(0, 0, 1000, 1000), minimized=False, foreground=True)
+        win_a_bg = WindowEntry(hwnd=101, pid=1001, title="窗口A - 笔记", rect=(0, 0, 1000, 1000), minimized=False, foreground=False)
+        win_b = WindowEntry(hwnd=202, pid=2002, title="窗口B - 微信", rect=(0, 0, 1000, 1000), minimized=False, foreground=True)
+        win_modal = WindowEntry(hwnd=303, pid=1001, title="覆盖确认对话框", rect=(200, 200, 800, 600), minimized=False, foreground=True)
+
+        async def _run_drift_case(new_windows_before_click: list[WindowEntry] | None) -> tuple[_DriftMockCore, Any, list[list[dict[str, Any]]]]:
+            dcore = _DriftMockCore([win_a])
+            d_driver = WindowsDesktopDriver(dcore, DesktopSeatScheduler(dcore), settle_delay_s=0.0)
+            d_mw = GuardrailMiddleware(dcore, gateway=gw, permission_mode="strict")
+            seen_msgs: list[list[dict[str, Any]]] = []
+
+            class _DriftLLM:
+                def __init__(self) -> None:
+                    self.n = 0
+                    self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+                async def _create(self, **kwargs: Any) -> Any:
+                    self.n += 1
+                    seen_msgs.append(kwargs["messages"])
+                    if self.n == 1:
+                        if new_windows_before_click is not None:
+                            dcore.set_windows(new_windows_before_click)
+                        tc = SimpleNamespace(
+                            id="drift_click_1",
+                            function=SimpleNamespace(
+                                name="mouse_click",
+                                arguments=json.dumps({"x": 500, "y": 500, "button": "left", "target_desc": "点击笔记正文"}),
+                            ),
+                        )
+                        return SimpleNamespace(
+                            choices=[SimpleNamespace(message=SimpleNamespace(content="点击窗口A正文", tool_calls=[tc]))],
+                            usage=SimpleNamespace(prompt_tokens=20, completion_tokens=10),
+                        )
+                    tc2 = SimpleNamespace(
+                        id="drift_fin_2",
+                        function=SimpleNamespace(name="finish", arguments=json.dumps({"summary": "已按最新画面重新决策完结"})),
+                    )
+                    return SimpleNamespace(
+                        choices=[SimpleNamespace(message=SimpleNamespace(content="完结", tool_calls=[tc2]))],
+                        usage=SimpleNamespace(prompt_tokens=20, completion_tokens=10),
+                    )
+
+            d_agent = ComputerUseAgent(
+                d_driver,
+                HarnessLLMClient(cfg.deepseek, client=_DriftLLM(), event_bus=bus),
+                d_mw,
+                gateway=gw,
+                event_bus=bus,
+                deliverables_root=td_path / "deliverables",
+                logs_root=td_path / "logs",
+                max_steps=4,
+            )
+            res = await d_agent.run("检查窗口状态", owner_id="ou_v2")
+            return dcore, res, seen_msgs
+
+        # Scenario A: foreground switches from A (101) to B (202) before click
+        core_a, res_a, msgs_a = await _run_drift_case([win_a_bg, win_b])
+        assert len(core_a.clicks) == 0, (
+            f"Scenario A (A->B drift) MUST NOT fire stale click! got core.clicks={core_a.clicks}"
+        )
+        assert res_a.ok and res_a.steps_taken == 2, f"Scenario A expected 2-step recovery, got: {res_a}"
+        fb_a = next(m["content"] for m in msgs_a[1] if m.get("role") == "tool")
+        assert "窗口漂移拦截" in fb_a and "窗口B - 微信" in fb_a, f"Scenario A feedback unexpected: {fb_a}"
+        last_user_a = json.dumps(msgs_a[1][-1]["content"], ensure_ascii=False)
+        assert "窗口B - 微信" in last_user_a, f"Scenario A next turn should receive refreshed Window B frame: {last_user_a[:300]}"
+
+        # Scenario B: modal dialog (303) pops up over A (101) before click
+        core_b, res_b, msgs_b = await _run_drift_case([win_a_bg, win_modal])
+        assert len(core_b.clicks) == 0, (
+            f"Scenario B (A->modal drift) MUST NOT fire stale click! got core.clicks={core_b.clicks}"
+        )
+        assert res_b.ok and res_b.steps_taken == 2, f"Scenario B expected 2-step recovery, got: {res_b}"
+        fb_b = next(m["content"] for m in msgs_b[1] if m.get("role") == "tool")
+        assert "窗口漂移拦截" in fb_b and "覆盖确认对话框" in fb_b, f"Scenario B feedback unexpected: {fb_b}"
+
+        # Positive case: foreground stays A (101) -> click MUST execute normally
+        core_ok, res_ok, _ = await _run_drift_case(None)
+        assert len(core_ok.clicks) == 1, f"Positive case (no drift) MUST execute click once, got: {core_ok.clicks}"
+        assert res_ok.ok and res_ok.steps_taken == 2
+
     print("[Gate 3] ComputerUseAgent: true_multi_turn+2frame+auto_pause_no_progress+step_gate+4D_trace -> PASS")
 
 

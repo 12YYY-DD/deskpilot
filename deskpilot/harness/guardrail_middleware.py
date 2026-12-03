@@ -285,9 +285,15 @@ class GuardrailMiddleware:
 
         # 5. Post-approval anti-drift verification (when operating on a known HWND)
         if obs is not None and obs.hwnd != 0 and tool_name in _PHYSICAL_TOOLS:
+            expected_title = (
+                obs.window_title
+                if obs.window_title and obs.window_title != "桌面全屏"
+                else None
+            )
             chk = await verify_before_commit_async(
                 self.core,
                 obs.hwnd,
+                expected_title_substr=expected_title,
                 original_window_title=obs.window_title,
             )
             if not chk.ok:

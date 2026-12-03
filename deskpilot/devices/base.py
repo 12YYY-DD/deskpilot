@@ -23,6 +23,8 @@ class ObservationFrame:
     hwnd: int = 0
     window_title: str = ""
     uia_elements: list[UIElement] = field(default_factory=list)
+    foreground_hwnd: int = 0
+    foreground_title: str = ""
 
 
 @dataclass(slots=True)

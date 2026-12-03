@@ -509,6 +509,48 @@ class WindowsDesktopDriver(DeviceDriver):
             )
         return None
 
+    async def _query_foreground_window(self) -> tuple[int, str]:
+        """Return (hwnd, title) of the current foreground window via core.list_windows(), or (0, '')."""
+        try:
+            wins = await asyncio.to_thread(self.core.list_windows)
+        except Exception:
+            return (0, "")
+        for w in wins:
+            if getattr(w, "foreground", False) and int(getattr(w, "hwnd", 0) or 0) != 0:
+                return (int(w.hwnd), str(getattr(w, "title", "") or ""))
+        return (0, "")
+
+    async def _detect_foreground_drift(self, prev: ObservationFrame) -> tuple[int, str, str] | None:
+        """Return (cur_hwnd, prev_title, cur_title) if foreground window drifted since `prev`, else None."""
+        if prev.foreground_hwnd == 0:
+            return None
+        cur_hwnd, cur_title = await self._query_foreground_window()
+        if cur_hwnd != 0 and cur_hwnd != prev.foreground_hwnd:
+            prev_title = prev.foreground_title or prev.window_title or f"HWND={prev.foreground_hwnd}"
+            cur_label = cur_title or f"HWND={cur_hwnd}"
+            return (cur_hwnd, prev_title, cur_label)
+        return None
+
+    async def _build_drift_abort_result(
+        self, prev: ObservationFrame, cur_hwnd: int, prev_title: str, cur_title: str
+    ) -> ToolExecResult:
+        fresh_frame = await self.observe_screen(scope="full", include_uia=True)
+        return ToolExecResult(
+            ok=False,
+            summary=(
+                f"窗口漂移拦截：点击前前台窗口已从「{prev_title}」切换为「{cur_title}」，"
+                "已中止按旧坐标点击，请根据最新画面重新决策。"
+            ),
+            data={
+                "drift_aborted": True,
+                "prev_hwnd": prev.foreground_hwnd,
+                "prev_title": prev_title,
+                "cur_hwnd": cur_hwnd,
+                "cur_title": cur_title,
+            },
+            observation=fresh_frame,
+        )
+
     async def observe_screen(
         self,
         *,
@@ -540,6 +582,11 @@ class WindowsDesktopDriver(DeviceDriver):
         else:
             cap = await asyncio.to_thread(self.core.capture_screen, 0, None, "jpeg", 82)
 
+        fg_hwnd, fg_title = await self._query_foreground_window()
+        if fg_hwnd == 0 and target_hwnd != 0:
+            fg_hwnd = target_hwnd
+            fg_title = window_title
+
         uia_elements: list[UIElement] = []
         if include_uia:
             try:
@@ -560,6 +607,8 @@ class WindowsDesktopDriver(DeviceDriver):
             scope=norm_scope,
             hwnd=target_hwnd,
             window_title=window_title,
+            foreground_hwnd=fg_hwnd,
+            foreground_title=fg_title,
             uia_elements=uia_elements,
         )
         self._last_observation = frame
@@ -601,11 +650,16 @@ class WindowsDesktopDriver(DeviceDriver):
             prev = await self._ensure_frame()
             px, py = norm_to_pixel(float(args["x"]), float(args["y"]), prev)
             btn = str(args.get("button") or "left").strip().lower()
+            drift: tuple[int, str, str] | None = None
             async with self.scheduler.acquire_desktop_seat("act-click", expected_hwnd=0):
-                if btn == "double":
-                    await asyncio.to_thread(self.core.double_click, px, py)
-                else:
-                    await asyncio.to_thread(self.core.click, px, py, "right" if btn == "right" else "left")
+                drift = await self._detect_foreground_drift(prev)
+                if drift is None:
+                    if btn == "double":
+                        await asyncio.to_thread(self.core.double_click, px, py)
+                    else:
+                        await asyncio.to_thread(self.core.click, px, py, "right" if btn == "right" else "left")
+            if drift is not None:
+                return await self._build_drift_abort_result(prev, *drift)
             new_frame, mad = await self._observe_after_action(prev)
             local_mad = round(
                 await asyncio.to_thread(compute_roi_mad, prev.jpeg_bytes, new_frame.jpeg_bytes, px, py, prev),
@@ -630,8 +684,13 @@ class WindowsDesktopDriver(DeviceDriver):
             prev = await self._ensure_frame()
             x1, y1 = norm_to_pixel(float(args["x1"]), float(args["y1"]), prev)
             x2, y2 = norm_to_pixel(float(args["x2"]), float(args["y2"]), prev)
+            drift = None
             async with self.scheduler.acquire_desktop_seat("act-drag", expected_hwnd=0):
-                await asyncio.to_thread(self.core.drag, x1, y1, x2, y2)
+                drift = await self._detect_foreground_drift(prev)
+                if drift is None:
+                    await asyncio.to_thread(self.core.drag, x1, y1, x2, y2)
+            if drift is not None:
+                return await self._build_drift_abort_result(prev, *drift)
             new_frame, mad = await self._observe_after_action(prev)
             local_mad = round(
                 await asyncio.to_thread(compute_roi_mad, prev.jpeg_bytes, new_frame.jpeg_bytes, x2, y2, prev),
@@ -669,23 +728,30 @@ class WindowsDesktopDriver(DeviceDriver):
             clear_first = bool(args.get("clear_first", False))
             press_enter = bool(args.get("press_enter", False))
             mapped_px: tuple[int, int] | None = None
+            has_xy = args.get("x") is not None and args.get("y") is not None
+            drift = None
             async with self.scheduler.acquire_desktop_seat("act-input", expected_hwnd=0):
-                if args.get("x") is not None and args.get("y") is not None:
-                    px, py = norm_to_pixel(float(args["x"]), float(args["y"]), prev)
-                    mapped_px = (px, py)
-                    await asyncio.to_thread(self.core.click, px, py, "left")
-                    await asyncio.sleep(0.08)
-                if clear_first:
-                    for _ in range(2):
-                        await asyncio.to_thread(self.core.hotkey, ["ctrl", "a"])
-                        await asyncio.sleep(0.04)
-                        await asyncio.to_thread(self.core.key, "backspace")
-                        await asyncio.sleep(0.04)
-                if text:
-                    await asyncio.to_thread(self.core.paste_text_atomic, text, True)
-                if press_enter:
-                    await asyncio.sleep(0.05)
-                    await asyncio.to_thread(self.core.key, "enter")
+                if has_xy:
+                    drift = await self._detect_foreground_drift(prev)
+                if drift is None:
+                    if has_xy:
+                        px, py = norm_to_pixel(float(args["x"]), float(args["y"]), prev)
+                        mapped_px = (px, py)
+                        await asyncio.to_thread(self.core.click, px, py, "left")
+                        await asyncio.sleep(0.08)
+                    if clear_first:
+                        for _ in range(2):
+                            await asyncio.to_thread(self.core.hotkey, ["ctrl", "a"])
+                            await asyncio.sleep(0.04)
+                            await asyncio.to_thread(self.core.key, "backspace")
+                            await asyncio.sleep(0.04)
+                    if text:
+                        await asyncio.to_thread(self.core.paste_text_atomic, text, True)
+                    if press_enter:
+                        await asyncio.sleep(0.05)
+                        await asyncio.to_thread(self.core.key, "enter")
+            if drift is not None:
+                return await self._build_drift_abort_result(prev, *drift)
             new_frame, mad = await self._observe_after_action(prev)
             local_mad: float | None = None
             if mapped_px is not None:
