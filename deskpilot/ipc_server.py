@@ -27,8 +27,10 @@ from websockets.asyncio.server import Server, ServerConnection, serve
 from deskpilot.config import (
     DEFAULT_CONFIG_PATH,
     normalize_agent_name,
+    normalize_permission_mode,
     update_deepseek_models,
     update_default_agent,
+    update_permission_mode,
 )
 from deskpilot.telemetry import RuntimeEvent, RuntimeEventBus, sanitize_payload
 from deskpilot.ui.balance import fetch_deepseek_balance
@@ -138,6 +140,26 @@ class LocalIpcServer:
             "items": [],
         }
         self._vram_mb: str = "0 MB"
+        self._agent_runtime: dict[str, Any] = (
+            dict(app.get_agent_runtime_state())
+            if hasattr(app, "get_agent_runtime_state")
+            else {
+                "run_id": "",
+                "state": "idle",
+                "step": 0,
+                "no_progress_streak": 0,
+                "pause_threshold": 4,
+                "tier": "flash",
+                "model": "",
+                "thought": "",
+                "next_tool": "",
+                "next_args_brief": "",
+                "last_result_brief": "",
+                "effect_mad": None,
+                "step_mode": "auto",
+                "permission_mode": getattr(getattr(app.config, "agent", None), "permission_mode", "strict"),
+            }
+        )
 
         # Command Registry (Command Pattern)
         self._commands: dict[str, Callable[[dict[str, Any]], Awaitable[Any]]] = {
@@ -150,6 +172,9 @@ class LocalIpcServer:
             "reset_takeover": self._cmd_reset_takeover,
             "clear_history": self._cmd_clear_history,
             "screenshot": self._cmd_screenshot,
+            "agent_control": self._cmd_agent_control,
+            "set_step_mode": self._cmd_set_step_mode,
+            "set_permission_mode": self._cmd_set_permission_mode,
             "service_restart": self._cmd_service_restart,
             "service_stop": self._cmd_service_stop,
         }
@@ -223,6 +248,8 @@ class LocalIpcServer:
         elif ev.kind == "feishu_in" and p.get("msg_type") == "card_action":
             if self._pending_approval and self._pending_approval.get("task_id") == p.get("task_id"):
                 self._pending_approval = None
+        elif ev.kind == "agent_step":
+            self._agent_runtime = dict(p)
 
         self.mirror.append_event(ev)
 
@@ -467,6 +494,7 @@ class LocalIpcServer:
                     "layer4_guardrails": "active",
                 },
                 "pending_approval": self._pending_approval,
+                "agent_runtime": dict(self._agent_runtime),
                 "recent_events": recent_evs,
                 "recent_artifacts": self._list_recent_artifacts(),
             }
@@ -586,6 +614,33 @@ class LocalIpcServer:
         self.mirror.write_snapshot(self.build_snapshot())
         return {"ok": True}
 
+    async def _cmd_agent_control(self, params: dict[str, Any]) -> dict[str, Any]:
+        action = str(params.get("action") or "").strip().lower()
+        if not action:
+            raise ValueError("Missing 'action' parameter")
+        res = self.app.control_active_agent(action)
+        if isinstance(res.get("state"), dict):
+            self._agent_runtime = dict(res["state"])
+        self.mirror.write_snapshot(self.build_snapshot())
+        return res
+
+    async def _cmd_set_step_mode(self, params: dict[str, Any]) -> dict[str, Any]:
+        mode = str(params.get("step_mode") or params.get("mode") or "auto").strip().lower()
+        canonical = self.app.set_step_mode(mode)
+        self._agent_runtime["step_mode"] = canonical
+        self.mirror.write_snapshot(self.build_snapshot())
+        return {"step_mode": canonical}
+
+    async def _cmd_set_permission_mode(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw = str(params.get("permission_mode") or params.get("mode") or "strict").strip()
+        canonical = normalize_permission_mode(raw)
+        if self.config_path.is_file():
+            update_permission_mode(canonical, self.config_path)
+        self.app.set_permission_mode(canonical, persist=False)
+        self._agent_runtime["permission_mode"] = canonical
+        self.mirror.write_snapshot(self.build_snapshot())
+        return {"permission_mode": canonical}
+
     async def _cmd_service_restart(self, _params: dict[str, Any]) -> dict[str, Any]:
         if self._on_restart is not None:
             await self._on_restart()
@@ -636,6 +691,8 @@ def attach_diagnostic_mirror(
         elif ev.kind == "feishu_in" and p.get("msg_type") == "card_action":
             if helper._pending_approval and helper._pending_approval.get("task_id") == p.get("task_id"):
                 helper._pending_approval = None
+        elif ev.kind == "agent_step":
+            helper._agent_runtime = dict(p)
         helper.mirror.append_event(ev)
         helper.mirror.write_snapshot(helper.build_snapshot())
 

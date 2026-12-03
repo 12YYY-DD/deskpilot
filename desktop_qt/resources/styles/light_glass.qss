@@ -151,6 +151,20 @@ QPushButton:hover {
 QPushButton:pressed {
     background-color: rgba(219, 234, 254, 245);
 }
+QPushButton:checked {
+    background-color: #2563EB;
+    border: 1px solid #1D4ED8;
+    color: #FFFFFF;
+    font-weight: 700;
+}
+QPushButton:disabled,
+QPushButton[primary="true"]:disabled,
+QPushButton[danger="true"]:disabled {
+    background-color: rgba(226, 232, 240, 145);
+    border: 1px solid rgba(148, 163, 184, 70);
+    color: #94A3B8;
+    font-weight: 500;
+}
 
 QPushButton[primary="true"] {
     background-color: #2563EB;
@@ -202,6 +216,33 @@ QFrame#ApprovalBanner {
     background-color: rgba(254, 242, 242, 232);
     border: 1px solid rgba(239, 68, 68, 120);
     border-radius: 10px;
+}
+
+/* Expert Agent Runtime & Single-Step Control Panel */
+QFrame#AgentRunPanel {
+    background-color: rgba(248, 250, 255, 224);
+    border: 1px solid rgba(37, 99, 235, 42);
+    border-radius: 10px;
+}
+QPlainTextEdit#AgentThoughtBox {
+    background-color: rgba(255, 255, 255, 215);
+    border: 1px solid rgba(15, 23, 42, 22);
+    border-radius: 7px;
+    padding: 4px 8px;
+    font-size: 12px;
+    color: #1E293B;
+}
+QComboBox#PermModeCombo {
+    padding: 3px 8px;
+    font-size: 12px;
+    font-weight: 600;
+    min-width: 112px;
+}
+QComboBox#PermModeCombo[dangerMode="true"] {
+    background-color: rgba(254, 226, 226, 240);
+    border: 1.5px solid #DC2626;
+    color: #B91C1C;
+    font-weight: 700;
 }
 
 QLineEdit, QComboBox {

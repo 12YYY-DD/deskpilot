@@ -195,6 +195,48 @@ struct ModelStats {
     }
 };
 
+struct AgentRuntimeState {
+    QString runId;
+    QString state = QStringLiteral("idle");  // "idle" | "running" | "waiting_step" | "paused" | "paused_no_progress"
+    int step = 0;
+    int noProgressStreak = 0;
+    int pauseThreshold = 4;
+    QString tier = QStringLiteral("flash");
+    QString model;
+    QString thought;
+    QString nextTool;
+    QString nextArgsBrief;
+    QString lastResultBrief;
+    bool hasEffectMad = false;
+    double effectMad = 0.0;
+    QString stepMode = QStringLiteral("auto");         // "auto" | "step"
+    QString permissionMode = QStringLiteral("strict"); // "strict" | "auto_approve" | "full_access"
+
+    static AgentRuntimeState fromJson(const QJsonObject& obj) {
+        AgentRuntimeState st;
+        if (obj.isEmpty()) return st;
+        st.runId = obj.value(QLatin1String("run_id")).toString();
+        st.state = obj.value(QLatin1String("state")).toString(QStringLiteral("idle"));
+        st.step = obj.value(QLatin1String("step")).toInt(0);
+        st.noProgressStreak = obj.value(QLatin1String("no_progress_streak")).toInt(0);
+        st.pauseThreshold = obj.value(QLatin1String("pause_threshold")).toInt(4);
+        st.tier = obj.value(QLatin1String("tier")).toString(QStringLiteral("flash"));
+        st.model = obj.value(QLatin1String("model")).toString();
+        st.thought = obj.value(QLatin1String("thought")).toString();
+        st.nextTool = obj.value(QLatin1String("next_tool")).toString();
+        st.nextArgsBrief = obj.value(QLatin1String("next_args_brief")).toString();
+        st.lastResultBrief = obj.value(QLatin1String("last_result_brief")).toString();
+        const QJsonValue madVal = obj.value(QLatin1String("effect_mad"));
+        if (madVal.isDouble()) {
+            st.hasEffectMad = true;
+            st.effectMad = madVal.toDouble();
+        }
+        st.stepMode = obj.value(QLatin1String("step_mode")).toString(QStringLiteral("auto"));
+        st.permissionMode = obj.value(QLatin1String("permission_mode")).toString(QStringLiteral("strict"));
+        return st;
+    }
+};
+
 struct TelemetrySnapshot {
     QString serviceState = QStringLiteral("stopped");
     QString feishuWs = QStringLiteral("stopped");
@@ -211,6 +253,7 @@ struct TelemetrySnapshot {
     bool layer3HumanTakeover = false;
     QString layer4Guardrails;
     ApprovalCardItem pendingApproval;
+    AgentRuntimeState agentRuntime;
     QStringList recentArtifacts;
 
     static TelemetrySnapshot fromJson(const QJsonObject& obj) {
@@ -235,6 +278,11 @@ struct TelemetrySnapshot {
         const QJsonValue apprVal = obj.value(QLatin1String("pending_approval"));
         if (apprVal.isObject()) {
             snap.pendingApproval = ApprovalCardItem::fromJson(apprVal.toObject());
+        }
+
+        const QJsonValue rtVal = obj.value(QLatin1String("agent_runtime"));
+        if (rtVal.isObject()) {
+            snap.agentRuntime = AgentRuntimeState::fromJson(rtVal.toObject());
         }
 
         const QJsonArray arts = obj.value(QLatin1String("recent_artifacts")).toArray();

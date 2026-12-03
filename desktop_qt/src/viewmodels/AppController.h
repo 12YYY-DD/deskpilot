@@ -35,6 +35,9 @@ public slots:
     void resetTakeover();
     void clearHistory();
     void takeScreenshot();
+    void setStepMode(const QString& mode);
+    void setPermissionMode(const QString& mode);
+    void controlAgent(const QString& action);
     void requestSnapshot();
     void gracefulShutdown();
 

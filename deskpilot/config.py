@@ -117,13 +117,33 @@ def normalize_agent_name(value: object) -> Literal["antigravity", "chatgpt_deskt
     )
 
 
+def normalize_permission_mode(value: object) -> Literal["strict", "auto_approve", "full_access"]:
+    """Normalize permission mode aliases ('严格护栏' -> 'strict', '智能免批' -> 'auto_approve', '完全访问' -> 'full_access')."""
+    raw = str(value or "strict").strip().lower()
+    if raw in ("strict", "", "严格护栏", "严格", "护栏"):
+        return "strict"
+    if raw in ("auto_approve", "auto", "smart", "智能免批", "免批"):
+        return "auto_approve"
+    if raw in ("full_access", "full", "all", "完全访问", "全权限", "自由模式"):
+        return "full_access"
+    raise ValueError(
+        f"不支持的 permission_mode='{value}'（仅允许 'strict'、'auto_approve' 或 'full_access'）。"
+    )
+
+
 class AgentConfig(BaseModel):
     default_agent: Literal["antigravity", "chatgpt_desktop"] = "antigravity"
+    permission_mode: Literal["strict", "auto_approve", "full_access"] = "strict"
 
     @field_validator("default_agent", mode="before")
     @classmethod
     def _normalize_default_agent(cls, v: object) -> Literal["antigravity", "chatgpt_desktop"]:
         return normalize_agent_name(v)
+
+    @field_validator("permission_mode", mode="before")
+    @classmethod
+    def _normalize_permission_mode(cls, v: object) -> Literal["strict", "auto_approve", "full_access"]:
+        return normalize_permission_mode(v)
 
 
 class SchedulerConfig(BaseModel):
@@ -434,6 +454,66 @@ def update_default_agent(
             while insert_at > sec_start + 1 and not lines[insert_at - 1].strip():
                 insert_at -= 1
             lines.insert(insert_at, f'default_agent = "{canonical}"')
+
+    updated_text = newline.join(lines) + (newline if original_text.endswith(("\n", "\r")) else "")
+    tomllib.loads(updated_text)
+    path.write_text(updated_text, encoding="utf-8")
+    return path
+
+
+def update_permission_mode(
+    mode: str = "strict",
+    config_path: str | Path | None = None,
+) -> Path:
+    """Safely update only `[agent] -> permission_mode` in TOML without touching comments or secrets."""
+    path = Path(config_path) if config_path else Path(os.environ.get("DESKPILOT_CONFIG", DEFAULT_CONFIG_PATH))
+    if not path.is_file():
+        raise ConfigLoadError(format_missing_config_guide(path))
+
+    canonical = normalize_permission_mode(mode)
+    original_text = path.read_text(encoding="utf-8")
+    newline = "\r\n" if "\r\n" in original_text else "\n"
+    lines = original_text.splitlines()
+
+    section_re = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
+    sec_start = -1
+    sec_end = len(lines)
+    for idx, line in enumerate(lines):
+        m = section_re.match(line)
+        if not m:
+            continue
+        sec_name = m.group(1).strip()
+        if sec_name == "agent":
+            sec_start = idx
+        elif sec_start != -1:
+            sec_end = idx
+            break
+
+    if sec_start == -1:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.append("[agent]")
+        lines.append(f'permission_mode = "{canonical}"')
+    else:
+        replaced = False
+        for idx in range(sec_start + 1, sec_end):
+            line = lines[idx]
+            stripped = line.lstrip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            m_kv = re.match(
+                r'^(\s*permission_mode\s*=\s*)(?:"[^"]*"|\'[^\']*\'|[^#\s]+)(\s*(?:#.*)?)$',
+                line,
+            )
+            if m_kv:
+                lines[idx] = f'{m_kv.group(1)}"{canonical}"{m_kv.group(2)}'
+                replaced = True
+                break
+        if not replaced:
+            insert_at = sec_end
+            while insert_at > sec_start + 1 and not lines[insert_at - 1].strip():
+                insert_at -= 1
+            lines.insert(insert_at, f'permission_mode = "{canonical}"')
 
     updated_text = newline.join(lines) + (newline if original_text.endswith(("\n", "\r")) else "")
     tomllib.loads(updated_text)

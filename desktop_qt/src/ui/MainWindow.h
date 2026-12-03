@@ -12,6 +12,7 @@
 #include <QListView>
 #include <QListWidget>
 #include <QMainWindow>
+#include <QPlainTextEdit>
 #include <QPoint>
 #include <QPushButton>
 #include <QSystemTrayIcon>
@@ -50,6 +51,7 @@ private:
     void setupTray();
     void loadExternalOrEmbeddedQss();
     void updateApprovalBanner(const ApprovalCardItem& appr);
+    void updateAgentRunPanel(const AgentRuntimeState& rt);
     static void setPillStyle(QLabel* lbl, const QString& text, const char* kind);
 
     AppController* m_controller = nullptr;
@@ -68,11 +70,22 @@ private:
     QLabel* m_lblFeishuPill = nullptr;
     QLabel* m_lblVramPill = nullptr;
 
-    // Left main chat & approval widgets
+    // Left main chat, approval & live agent run panel widgets
     QFrame* m_approvalBanner = nullptr;
     QLabel* m_lblApprovalTitle = nullptr;
     QLabel* m_lblApprovalSummary = nullptr;
     QHBoxLayout* m_approvalBtnLayout = nullptr;
+    QFrame* m_agentRunPanel = nullptr;
+    QLabel* m_lblAgentStatePill = nullptr;
+    QLabel* m_lblAgentProgress = nullptr;
+    QComboBox* m_cmbPermMode = nullptr;
+    QPushButton* m_btnModeAuto = nullptr;
+    QPushButton* m_btnModeStep = nullptr;
+    QPlainTextEdit* m_txtAgentThought = nullptr;
+    QPushButton* m_btnAgentStepOnce = nullptr;
+    QPushButton* m_btnAgentResume = nullptr;
+    QPushButton* m_btnAgentPause = nullptr;
+    QPushButton* m_btnAgentStop = nullptr;
     QListView* m_chatView = nullptr;
     QLineEdit* m_cmdInput = nullptr;
 

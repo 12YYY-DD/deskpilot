@@ -1,24 +1,27 @@
-# DeskPilot — 手机远程语音/图文操控电脑的多任务桌面 Agent（v0.8.1）
+# DeskPilot — 通用电子设备专家系统与远程桌面协同 Agent（v2.0.0-alpha）
 
-DeskPilot 是一套运行在 Windows 个人电脑上的远程桌面协同代理：无需公网 IP 或内网穿透，通过**飞书 WebSocket 长连接**接收手机语音条、文字、图片与图文混排指令，在本地以后端 **`0 MB` GPU 显存常驻**完成离线中文语音转写、高速 C++20 桌面观察与安全操控；采用**前后端 C/S 解耦架构**，前端提供**原生 C++20 Qt 6.9.3 浅色毛玻璃桌面控制中心（`dist_qt\DeskPilot.exe`、`DeskPilot.lnk` 桌面快捷方式 + Win32 Job Object 零孤儿托管 + 开机静默托盘自启）**，双向同步飞书消息流、一键热切默认委派智能体（**Antigravity / ChatGPT 桌面端**）、实时查看 DeepSeek 余额与模型调用，支持**免密一键进入与登录后主窗句柄交接、声明式覆盖清空、实时撤单/改单（Live Steering）**，并将全部运行产出统一归档至 `outputs/` 专属目录。
+DeskPilot 是一套运行在 Windows 个人电脑上的**通用电子设备操作专家系统**：无需公网 IP 或内网穿透，通过**飞书 WebSocket 长连接**接收手机语音条、文字与图片指令，在本地以后端 **`0 MB` GPU 显存常驻**运行离线中文语音转写、C++20 原生桌面观察与多模态 Tool-Calling 专家循环——**无需为陌生软件编写专属适配器**，即可自主查找入口（含 Windows MSIX 商店应用 1 步秒开）、操作界面、通过全屏 `effect_mad` 与局部 `local_mad` 判断操作是否生效、实时接住中途改要求（Live Steering 2.0），并将真实产出文件自动核验回传。
 
-- 详细五层架构、C/S 本机 IPC 协议与 Qt 6.9.3 客户端设计：见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+前端采用前后端 C/S 解耦的**原生 C++20 Qt 6.9.3 浅色毛玻璃桌面控制中心（`dist_qt\DeskPilot.exe`、`DeskPilot.lnk` + Win32 Job Object 零孤儿托管 + 开机静默托盘自启）**，内置**专家实时思考预览、自动 / 单步放行门控、暂停 / 继续 / 即时停止**以及**三档访问权限切换（严格护栏 / 智能免批 / 完全访问）**。
+
+- 详细架构设计（v2.0 三支柱与 C/S 协议）：见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 - 项目双对话协同工作流与文档目录治理规范（严禁写 C 盘）：见 [`docs/WORKFLOW.md`](docs/WORKFLOW.md) 与 [`AGENTS.md`](AGENTS.md)
-- 演进计划与路线图目录：见 [`plan/v2_expert_system_plan.md`](plan/v2_expert_system_plan.md)
-- 阶段交接手册与最新里程碑台账：见 [`交接/IMPLEMENTATION_PLAYBOOK.md`](交接/IMPLEMENTATION_PLAYBOOK.md)
+- 演进路线图与真机诊断实验台账：见 [`plan/v2_expert_system_plan.md`](plan/v2_expert_system_plan.md)
+- 完整版本演进史与每轮问题/技术栈/方案记录：见 [`CHANGELOG.md`](CHANGELOG.md)
+- 阶段交接手册与全量 26 项门禁命令：见 [`交接/IMPLEMENTATION_PLAYBOOK.md`](交接/IMPLEMENTATION_PLAYBOOK.md)
 
 ---
 
-## 一、五层架构与原生 Qt 6.9.3 桌面控制台亮点
+## 一、v2.0 核心架构与桌面控制台亮点
 
 | 层级 | 模块位置 | 核心能力与指标 |
 | --- | --- | --- |
-| **桌面表现层 (`Desktop Qt 6.9.3 Client`)** | `desktop_qt/src/*`<br>`desktop_qt/resources/styles/light_glass.qss`<br>`scripts/Build-DesktopQt.ps1`<br>`scripts/Install-DesktopShortcut.ps1` | 原生 C++20 Qt 6.9.3 Widgets 浅色毛玻璃桌面客户端（`dist_qt\DeskPilot.exe`，Win11 DWM Acrylic/Mica + 外置 QSS 换肤 + SVG 矢量图标）；`DaemonManager` 静默无黑框托管后端 + Win32 Job Object（`KILL_ON_JOB_CLOSE`）零孤儿生命周期；点右上角 `×` 瞬隐真退出并连带停机，标题栏「后台托盘」按需常驻；支持 `--start-minimized` 开机静默驻留托盘、飞书消息双向同步、内嵌即时审批条（响应 `approval_cleared`）、**Antigravity / ChatGPT 桌面端**默认智能体热切换、DeepSeek `/user/balance` 实时余额与三档模型热更新 |
-| **第 0 层：飞书网关、本地语音与本机 IPC (`Gateway, ASR & IPC`)** | `deskpilot/gateway_feishu.py`<br>`deskpilot/asr_local.py`<br>`deskpilot/ipc_server.py`<br>`deskpilot/telemetry.py`<br>`deskpilot/config.py` | 独立线程 `lark.ws.Client` 长连接 + 主人 `owner_open_id` 强白名单；PyAV 纯内存 `.opus` 解码 + `faster-whisper` 纯 CPU INT8 中文桌面热词转写（**`0 MB` GPU 显存**）；卡片回调 **`< 1 ms`** 唤醒主协程防 `200340` 超时，支持 `cancel_pending_approvals` 实时撤单/改单并发射 `approval_cleared`；`LocalIpcServer` 严格仅监听 `127.0.0.1` + 每进程随机令牌鉴权 + 异步并发指令分发 + 自动输出全脱敏只读诊断镜像（`logs/ui_state_snapshot.json` 与 `logs/ui_events.jsonl`）；`--parent-pid` 看门狗 + `logs/daemon.pid` 单实例防双连 |
-| **第 1 层：混合高速观察层 (`Observer`)** | `native/src/uia_snapshot.cpp`<br>`native/src/dxgi_capture.cpp` | C++20 静态编译 `deskcore.dll`（纯 C-ABI，0 MinGW 动态依赖）；`IUIAutomationCacheRequest` 单缓存批量抓树（`~15-23 ms < 30 ms`）+ IoU 合并 + 透明阴影窗免疫 + 模态遮挡裁剪；默认零显存 `GDI BitBlt(CAPTUREBLT)` -> `PrintWindow`（独显直连 MUX 下严格 `0 MB` VRAM，支持显式开启 iGPU DXGI）+ SoM `[id]` 画框 + SSE2 SIMD MAD 动画静止器 |
-| **第 2 层：分层规划、实时改单与双轨调度 (`Planner & Scheduler`)** | `deskpilot/llm_deepseek.py`<br>`deskpilot/scheduler.py`<br>`deskpilot/blackboard.py`<br>`deskpilot/stage_runner.py`<br>`deskpilot/main.py` | DeepSeek-V4/V4.1 路由（`deepseek-v4-pro` 深度规划 / `deepseek-flash` 关闭思考链极速单步原生多模态看图 + 10x10 坐标网格 + 帧差无变化告警）；**三域规范分类 + `EventContextPool` + `ConversationHistory(8 轮，含统一媒体 `screenshot_path`)**；**实时撤单/改单（Live Steering）**自动静默撤回挂起红灯审批并将上下文注入改单拆解；**Control / Payload 严格分离**杜绝控制语泄露为聊天正文；定向窗口截屏前短片 `DesktopSeatLock` 置顶防遮挡；`CAP_BG` 并行池 + 非破坏性焦点检查 + 零 Token `DONE.json` 黑板监听 |
-| **第 3 层：原生执行与领域容器 (`Executor`)** | `native/src/win32_input.cpp`<br>`native/src/takeover_hook.cpp`<br>`deskpilot/domain_executors.py`<br>`deskpilot/adapters/*` | `SendInput` 魔数签名 `0x41475901` 与硬件多媒体键；文本/图片/`CF_HDROP` 本地文件全格式原子剪贴板事务；CoreAudio `get_volume`/`set_volume` 回传真实前后轨迹；`WH_MOUSE_LL`/`WH_KEYBOARD_LL` `< 0.1 ms` 自动让权；左手新增 `clear_input` 与 `paste_text(replace=True)` 幂等清空覆盖；右手红绿灯受控 PowerShell；`WebEdgeExecutor` 事前定仓归档；软件域**三级应用调动 + 登录后过渡小窗到主窗句柄交接（防小窗抢跑）**、微信/QQ/飞书防错发与草稿双清、**Antigravity `Playground`** 与 **ChatGPT Windows 桌面端（`ChatGPT.exe`）**双智能体适配器 |
-| **第 4 层：验证与红绿灯护栏 (`Verifier & Guardrails`)** | `deskpilot/guardrails.py` | 绿灯自动执行 / **红灯（发送/提交/删除/付款/输入态回车/高危系统 PowerShell 命令）画红框推飞书确认（Qt 桌面控制中心同步审批条，撤单/处理后即时收起）并立释焦点锁** + 审批后 `verify_before_commit_async` 二次防串台核验 / **免密一键进入（如「进入微信」「快速登录」）与真风控（密码/验证码输入框、`请在手机上确认`、扫码登录、滑块图形验证码、闭卷监考）精准分层，真风控 100% 零点击硬停机转人工** |
+| **桌面表现层 (`Desktop Qt 6.9.3 Client`)** | `desktop_qt/src/*`<br>`desktop_qt/resources/styles/light_glass.qss`<br>`scripts/Build-DesktopQt.ps1`<br>`scripts/Install-DesktopShortcut.ps1` | 原生 C++20 Qt 6.9.3 Widgets 浅色毛玻璃客户端（`dist_qt\DeskPilot.exe`，Win11 DWM Acrylic/Mica + 外置 QSS + Fusion 浅色托盘菜单）；左栏集成 **专家运行与单步控制面板**（实时思考摘要与下一步动作预览、`自动`/`单步放行` 切换、`▶ 单步放行`/`⏩ 继续`/`⏸ 暂停`/`⏹ 停止任务`、**三档访问权限下拉框**）；Win32 Job Object（`KILL_ON_JOB_CLOSE`）零孤儿退出；点右上角 `×` 瞬隐真退出，支持 `--start-minimized` 开机静默托盘自启、飞书双向消息同步、DeepSeek 余额与双档模型热更新 |
+| **第 0 层：飞书网关、离线语音与本机 IPC** | `deskpilot/gateway_feishu.py`<br>`deskpilot/asr_local.py`<br>`deskpilot/ipc_server.py`<br>`deskpilot/telemetry.py`<br>`deskpilot/config.py` | 独立线程 `lark.ws.Client` 长连接 + 主人 `owner_open_id` 强白名单；PyAV 纯内存 `.opus` 解码 + `faster-whisper` 纯 CPU INT8 离线语音转写（**`0 MB` GPU 显存**）；卡片回调 `< 1 ms` 异步唤醒；`LocalIpcServer` 仅监听 `127.0.0.1` + 每进程随机令牌鉴权 + 并发分发 + 全脱敏只读诊断镜像（`logs/ui_state_snapshot.json` 与 `logs/ui_events.jsonl`）；`--parent-pid` 看门狗 + `logs/daemon.pid` 防双连 |
+| **第 1 层：C++20 原生高速引擎 (`Observer & Core`)** | `native/src/uia_snapshot.cpp`<br>`native/src/dxgi_capture.cpp`<br>`native/src/win32_input.cpp`<br>`native/src/takeover_hook.cpp` | 静态编译 `deskcore.dll`（纯 C-ABI，0 外部 MinGW DLL 依赖）；`IUIAutomationCacheRequest` 单缓存抓树（`< 30 ms`）+ 默认零显存 `GDI BitBlt(CAPTUREBLT)` -> `PrintWindow`（独显直连 MUX 下严格 `0 MB` VRAM）；`SendInput(0x41475901)` + 文本/图片/`CF_HDROP` 原子剪贴板 + CoreAudio 音量 + `WH_MOUSE_LL`/`WH_KEYBOARD_LL` `< 0.1 ms` 真人碰键鼠让权 |
+| **第 2 层：通用 Computer-Use Harness (`deskpilot/harness/`)** | `deskpilot/harness/agent_loop.py`<br>`deskpilot/harness/llm_client.py`<br>`deskpilot/harness/seat_lock.py`<br>`deskpilot/harness/memory.py` | 彻底退役旧 v1 规则状态机（净减负 `-11,659` 行）；原生 OpenAI 真多轮 `assistant(tool_calls) -> tool` 对话（滑动保留最近 2 帧原图 + 6500 字工具输出零二次截断）；快慢双档自动路由（日常 `deepseek-flash` -> 连卡 2 步或实时纠偏自动升 `deepseek-v4-pro` 破局）；**进展驱动无进展暂停状态机**（安全上限 80 步，连卡 4 步自动暂停待命）；**Live Steering 2.0 中途改单抢占**；每轮自动落盘四维诊断轨迹 `logs/v2_runs/<run_id>/` |
+| **第 3 层：控制物件体系 (`deskpilot/devices/`)** | `deskpilot/devices/base.py`<br>`deskpilot/devices/app_catalog.py`<br>`deskpilot/devices/windows_desktop.py` | 统一抽象 `DeviceDriver`（统一 `0..1000` 归一化坐标系）；`WindowsDesktopDriver` 提供 12 项正交原子工具（含 `read_text_file` 分页读长文件、`save_screenshot` DPI 感知无裁边高清截屏、基于 `Get-StartApps` 的 Windows MSIX/Store 应用 1 步秒开、以及纯 CPU Pillow `compute_roi_mad` 局部 `local_mad` 攻克 1 像素光标盲区） |
+| **第 4 层：工具级安全中间件 (`Guardrails`)** | `deskpilot/harness/guardrail_middleware.py`<br>`deskpilot/guardrails.py` | 支持三档访问权限实时热切：**`🛡️ 严格护栏`**（默认：真凭据/扫码/验证码/监考 `HUMAN_HANDOFF_GATE` 0 点击硬停 + 高危发送/删除/Shell `RED_LIGHT` 红框审批与二次防漂移核验）、**`⚡ 智能免批`**（常规 UI 免批，保留合规硬停与高危 Shell 审批）、**`🔓 完全访问`**（跳过全部审批与启发式拦截直接执行）；**全部三档模式均强制保留物理真人键鼠 `< 0.1 ms` 接管锁** |
 
 ---
 
@@ -50,8 +53,8 @@ DeskPilot 是一套运行在 Windows 个人电脑上的远程桌面协同代理�
 1. 复制模板 `config.example.toml` 为 `config.toml`（已在 `.gitignore` 中严格忽略，不会被提交）：
    - 填入 `[feishu]` 的 `app_id` 与 `app_secret`；
    - **`owner_open_id` 先留空**（首次启动自动进入「配对只读模式」）；
-   - 填入 `[deepseek]` 的 `api_key`；
-   - 可选在 `[agent]` 配置 `default_agent = "antigravity"` 或 `"chatgpt_desktop"`（亦可在桌面客户端右上角一键热切换并自动写回）。
+   - 填入 `[deepseek]` 的 `api_key`（推荐使用支持原生多模态 Tool-Calling 的 `deepseek-flash` + `deepseek-v4-pro`）；
+   - 可选在 `[agent]` 配置 `permission_mode = "strict"`（或 `"auto_approve"` / `"full_access"`，亦可在 Qt 面板随时热切）。
 2. **先启动 DeskPilot**（双击桌面 `DeskPilot.lnk` 原生 Qt 桌面控制中心，或双击仓库根目录 `Start-DeskPilot.cmd`），等待显示飞书 WebSocket 长连接客户端已启动。
    > **避坑提示**：飞书开放平台要求**本地必须先建立长连接**，在网页后台点击「使用长连接接收事件 -> 保存」才会校验通过！
 
@@ -90,12 +93,10 @@ Windows 锁屏界面（`Win+L`）与 UAC 弹窗运行在系统隔离的 **Secure
 
 ## 四、日常运行、编译部署、专属产出区与开机自启
 
-### 1. 专属产出归档目录 `E:\deskpilot\outputs\`
-运行期间产出的全部文件统一归档在 `outputs\`（已在 `.gitignore` 中忽略，不污染代码树）：
-- `outputs\deliverables\`：黑板任务成品与网页下载事前定仓归档文件（`web_<ts>_<task_id>\`）
-- `outputs\antigravity_tasks\`：Antigravity 独立无项目对话专属产出目录
-- `outputs\captures\`：桌面与窗口截图归档
-- `outputs\_blackboard_runs\`：复杂任务黑板工作区
+### 1. 专属产出归档目录 `E:\deskpilot\outputs\` 与四维诊断 `E:\deskpilot\logs\`
+- `outputs\deliverables\<run_id>\`：每轮专家任务专属产出目录（完成后自动核验并回传飞书）
+- `outputs\captures\`：快捷截屏与入站图片归档
+- `logs\v2_runs\<run_id>\`：每步四维诊断日志（`trace.jsonl`、`step_XX.jpg`、红十字点击图 `step_XX_click.jpg`、`summary.json`）
 
 ### 2. 日常原生 Qt 6.9.3 桌面控制中心（推荐，无黑框、后端 `0 MB` 显存）
 - 编译并一键打包独立运行目录 `dist_qt\DeskPilot.exe`：
@@ -106,13 +107,10 @@ Windows 锁屏界面（`Win+L`）与 UAC 弹窗运行在系统隔离的 **Secure
   ```powershell
   powershell -NoProfile -ExecutionPolicy Bypass -File E:\deskpilot\scripts\Install-DesktopShortcut.ps1
   ```
-- 双击桌面 **`DeskPilot.lnk`** 启动；点击右上角 `×` **零延迟隐藏窗口并彻底退出前后端**（0 残留后台进程）；如需后台值守请点击标题栏「后台托盘」按钮，双击托盘图标或桌面快捷方式可随时唤回主界面。
+- 双击桌面 **`DeskPilot.lnk`** 启动；点击右上角 `×` **零延迟隐藏窗口并彻底退出前后端**（0 残留后台进程）；如需后台值守请点击标题栏「后台托盘」按钮，右键托盘菜单采用清晰白底 `Fusion` 样式。
 
 ### 3. 宿主机真实桌面硬件自检（首次运行前建议执行）
-直接双击仓库根目录的 **`Run-Host-Check.cmd`**，将自动验证：
-- `deskcore.dll` 静态编译完整性与跨进程靶窗 8 项门禁；
-- 真实桌面的 UIA 抓树耗时、零显存截屏（输出预览至 `logs\host_check_preview.jpg`）、`0 MB` GPU 显存核验；
-- 5 秒真人触碰物理鼠标 / 点击 / 双按 `Esc` 实时让权检测。
+直接双击仓库根目录的 **`Run-Host-Check.cmd`**，将自动验证 `deskcore.dll` 静态编译完整性、UIA 抓树耗时、`0 MB` GPU 显存截屏及 5 秒真人碰键鼠实时让权。
 
 ### 4. 命令行排障启动、原生内核编译与全量自检
 - 命令行终端启动（排障用）：**`Start-DeskPilot.cmd`**
@@ -127,13 +125,12 @@ Windows 锁屏界面（`Win+L`）与 UAC 弹窗运行在系统隔离的 **Secure
 
 ### 5. 注册 Windows 开机最高权限自启（默认静默托盘启动 Qt 客户端，需管理员 PowerShell）
 ```powershell
-# 预览生成的 Task Scheduler XML（无需管理员权限，默认 DesktopClient 模式 -> dist_qt\DeskPilot.exe --start-minimized）
+# 预览生成的 Task Scheduler XML（默认 DesktopClient 模式 -> dist_qt\DeskPilot.exe --start-minimized）
 powershell -NoProfile -ExecutionPolicy Bypass -File E:\deskpilot\scripts\Register-AutoStart.ps1 -Action DryRun
 
 # 安装开机自启任务（登录时 AtLogOn + InteractiveToken + HighestAvailable + PT0S 无 72 小时限制 + 崩溃自动重启）
 powershell -NoProfile -ExecutionPolicy Bypass -File E:\deskpilot\scripts\Register-AutoStart.ps1 -Action Install
 
-# 如需纯命令行无界面守护模式，可显式附加 -Mode HeadlessDaemon
 # 查询状态 / 卸载
 powershell -NoProfile -ExecutionPolicy Bypass -File E:\deskpilot\scripts\Register-AutoStart.ps1 -Action Status
 powershell -NoProfile -ExecutionPolicy Bypass -File E:\deskpilot\scripts\Register-AutoStart.ps1 -Action Uninstall
@@ -141,13 +138,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File E:\deskpilot\scripts\Registe
 
 ---
 
-## 五、常用手机飞书语音/文字指令示例
+## 五、常用手机飞书与桌面端指令示例
 
-- **0-Token 极速系统指令**：`截屏` / `任务状态` / `复位接管` / `取消`（有挂起红灯审批时立即撤单并收起桌面审批条）
-- **微信免密进入 + 无遮挡定向截屏 + 实时改单**：
-  - 「打开微信给准备寿司吧截一张 DeskPilot 的图片发给他」-> 自动点击免密「进入微信」并等待主窗句柄交接、自动置顶抓取无遮挡 DeskPilot 窗口、纯图草稿推红框确认卡（零文字泄露）。
-  - 审批等待期间直接说「把汉字删了」或「取消」-> 触发 Live Steering 立即静默撤回旧待审任务并按最新干净意图重拟草稿。
-- **双智能体一键切换委派**：
-  - 在 Qt 桌面控制中心右上角一键切换默认智能体（`Antigravity` / `ChatGPT 桌面端`）；明确点名谁就走谁，泛指「让智能体帮忙处理」自动走当前默认智能体。
-- **系统域跨轮记忆与精准回滚**：「把电脑音量调成 5，把屏幕亮度调成 60」-> 下一句直接说「调回来」，凭 `ConversationHistory` 真实前后读数原路还原。
-- **三域串联与长程黑板协同**：「把电脑音量调成 8，然后去网页搜一张风景照片下载到本地，最后上传给智能体写文案」-> Edge 另存为直落 `outputs\deliverables\web_*` 专属仓，并通过 `EventContextPool` 将纯绝对路径传入智能体新会话。
+- **0-Token 极速系统指令**：`截屏` / `任务状态` / `复位接管` / `取消` / `严格护栏` / `智能免批` / `完全访问`
+- **陌生软件端到端任务 + 中途实时改要求（Live Steering 2.0）**：
+  - 「帮我读取 `E:\deskpilot\交接\IMPLEMENTATION_PLAYBOOK.md` 的内容，然后打开 Notion 新建一篇页面写一份简明阶段总结，写完后在产出目录留存一份总结的 md 备份和 Notion 页面截图发我」
+  - 执行中途随时追加一句：「正文末尾再加一条『下一步将演进为 v2.0 通用专家系统』」-> 自动抢占过时步骤、升 `deepseek-v4-pro` 转向写入并交回真实文件。
+- **单步观察与精细调试**：在 Qt6 运行面板点选 **`单步放行`**，即可在每一步点击/输入前预览模型思考与目标参数，按 **`▶ 单步放行`** 逐步确认或随时点击 **`⏹ 停止任务`**。
