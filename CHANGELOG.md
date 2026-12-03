@@ -16,6 +16,7 @@ flowchart LR
     V081 --> S0["Step 0<br/>托盘浅色修复 + 文档治理铁律"]
     S0 --> V20A["v2.0-alpha (Phase 8A)<br/>推倒规则机 (-1.16万行)<br/>DeviceDriver + 通用 Harness"]
     V20A --> V20A2["v2.0-alpha (Phase 8A.2)<br/>进展驱动状态机 + 真多轮工具<br/>Qt6 思考与单步放行面板"]
+    V20A2 --> V20A3["v2.0.0-alpha (Phase 8A.3 终验)<br/>三档权限 + MSIX秒开 + local_mad<br/>Notion中途改单 26步闭环 PASS"]
 ```
 
 ---
@@ -188,12 +189,40 @@ flowchart LR
   3. **废弃固定 25 步，升级为「进展驱动状态机」**：安全上限提至 `80` 步；统一检测重复调用签名、连续相同文本输出哈希、`effect_mad < 0.8` 与报错——重复即在 `tool` 返回追加警示，连卡 2 步自动升级 `deepseek-v4-pro` 破局，连续 4 步无进展自动挂起为 `paused_no_progress` 等待主人纠偏/单步/继续/停止。
   4. **Qt 6.9.3 新增「专家运行与单步控制面板」(`AgentRunPanel`)**：实时渲染运行状态胶囊、步数/无进展计数/模型档位、思考摘要与下一步动作预览；支持 `自动` / `单步放行` 实时切换（含清晰蓝底选中态与灰态禁用反馈）及 `▶ 单步放行` / `⏩ 继续` / `⏸ 暂停` / `⏹ 停止任务`（点击停止后即使 LLM 正在思考也保证 0 额外工具执行）。
 - **量化成果**：
-  - 全量门禁复测通过（`--check`、`test_v2_expert_harness.py` 4/4、`test_phase7b_qt_client.py` 3/3、`test_phase6_desktop_ui.py` 6/6），`DeskPilot.exe`（533.9 KB）0 告警部署，0 密钥/构建产物入库，**`0 MB`** GPU 显存，整装待发 **真机陌生软件诊断实验 #2**。
+  - 全量门禁复测通过（`--check`、`test_v2_expert_harness.py` 4/4、`test_phase7b_qt_client.py` 3/3、`test_phase6_desktop_ui.py` 6/6），`DeskPilot.exe`（533.9 KB）0 告警部署，0 密钥/构建产物入库，**`0 MB`** GPU 显存。
+
+---
+
+## Round 9 | `v2.0.0-alpha`（Phase 8A.3 终验闭环）：三档访问权限、MSIX 秒开、竞态抢占与局部 ROI `local_mad`
+
+- **时间**：2026-12-02 18:25 至 2026-12-03 14:05
+- **Git 里程碑**：分支 `feat/v2-expert-harness`，提交 `8c85b0f` -> `c930acf` -> `3fc5c80`（准备 `--no-ff` 合并 `main` 并发布 Tag `v2.0.0-alpha`）
+- **核心技术栈**：
+  - 三档访问权限治理（`strict` / `auto_approve` / `full_access` + `config.toml` 无损定点回写 + Qt6 顶栏 `PermModeCombo` 红框高亮 + 飞书 0-token 快捷切换）、Windows MSIX/Store 通用扫描（静默 `Get-StartApps` + `explorer.exe shell:AppsFolder\...`）、DPI 感知原生高清截屏工具 `save_screenshot`、纯 CPU Pillow 局部 ROI 帧差 `compute_roi_mad`（`local_mad`）与导航快捷键精准进展判据。
+- **本轮遇到的真实问题（连续 4 轮真机科学诊断实验 #2 至 #5）**：
+  1. **实验 #2（`run_20261202_182554_10bb31`，79 步首次自主跑通 Notion 并交付产物）暴露 3 个痛点**：
+     - **6 次莫名红灯审批**：`guardrail_middleware.py` 将快捷键说明写死为 `"发送快捷键 ..."`，护栏命中 `"发送"` 二字，把 `Escape`、`Ctrl+A` 全判红灯审批；
+     - **找 Notion 绕了 33 步**：本机 Notion 为微软商店 MSIX/Appx 应用，`AppCatalog` 未扫描 `Get-StartApps`；
+     - **截图右边缘裁切 1/3**：缺少专用截图工具，模型手写的 `.NET PrimaryScreen.Bounds` 未做 DPI 感知。
+  2. **实验 #3（`run_20261202_190534_af9431`，1 步秒开 Notion + 0 误审批）暴露 3 个深层 Bug**：
+     - **中途改单竞态吞单**：纠偏消息在 Step 9 调用 `v4-pro`（耗时 32s）后 0.1s 到达，返回后未检查 `_steering_queue` 非空而执行过时滚轮，触发 `paused_no_progress` 时 `_gate_event.clear()` 清掉了唤醒信号；
+     - **滚轮传参位置倒置**：`windows_desktop.py` 将 `(px, py, delta)` 位置传入 `core.scroll(delta, x, y)`，鼠标飞到屏幕外负坐标还反向滚动；
+     - **单按 `Escape` 拒收**：未透传 `allow_esc=True` 被 `deskcore.dll` 拦下。
+  3. **实验 #4（`run_20261203_132806_e82167`，1 步秒开 + 滚轮丝滑 + 插话成功抢占）暴露 1 个通用视觉盲区**：
+     - **1 像素文字光标盲区**：第 11–12 步点击正文并按 `Ctrl+End` 其实已把光标 `|` 放到文末 `原则|`，但 1 像素宽光标在 2560x1600 全屏下 `effect_mad` 仅 `0.02 < 0.8`，被误判无进展，诱使模型怀疑自己原地反复点击并触发自动暂停。
+- **架构决策与解决方案**：
+  1. **三档访问权限模式 + 彻底修复快捷键误报 (`8c85b0f`)**：将 `"发送快捷键"` 改为 `"触发快捷键"` 并收紧聊天窗口标题识别；落地 `strict` / `auto_approve` / `full_access` 三档权限（`full_access` 跳过红灯弹窗与启发式拦截，**始终保留物理真人键鼠 `<0.1ms` 接管锁**），Qt6 客户端（543.1 KB）新增醒目 `PermModeCombo` 下拉切换。
+  2. **控制物件补强 (`8c85b0f` + `c930acf`)**：`AppCatalog` 接入静默 `Get-StartApps` 缓存实现全 Windows MSIX 应用 1 步秒开；新增第 12 项原子工具 `save_screenshot`（真实 PNG 转码、全屏无裁边）；修正 `core.scroll(delta=delta, x=px, y=py)` 与 `Escape allow_esc=True`。
+  3. **Live Steering 2.0 竞态抢占 (`c930acf`)**：LLM 返回后立即检查 `_steering_queue` 丢弃过时计划；进入 `paused_no_progress` 与 `_wait_for_gate` 清事件前双重防挂起保护。
+  4. **局部 ROI 帧差 `local_mad` + 光标/导航进展判据 (`3fc5c80`)**：纯 CPU Pillow 计算落点周围 `320x160` 区域 `local_mad`（0 MB 显存），非重复 `Ctrl+End` 等导航键与 `local_mad >= 0.4` 的点击不再误判停滞，并补齐通用编辑器定位即输入提示词规范。
+- **量化成果（真机实验 #5 终验：`run_20261203_135413_96e2da`）**：
+  - **陌生软件（零适配器）+ 中途改要求 + 真实产物全链路 PASS**：总步数由 79 步压缩至 **26 步**（`flash=22 / pro=4`），Step 4 **1 步秒开 Notion**，Step 13 `local_mad=5.33`（全屏 `0.27`）精准捕获光标定位，Step 20 成功写入中途要求「下一步将演进为 v2.0 通用专家系统」，真实交付 Markdown 备份与高清截图；
+  - 全量 5 大门禁套件（26/26 项）全部 PASS，`0` 密钥/编译产物入库，后端严格维持 **`0 MB`** GPU 显存。
 
 ---
 
 ## 下一阶段预告（详见 [`plan/v2_expert_system_plan.md`](plan/v2_expert_system_plan.md)）
 
-- **Phase 8A 收口**：完成真机实验 #2（Notion 写总结 + 中途 Live Steering + 单步/暂停验证）并合入 `main` 发布 `v2.0.0-alpha`。
+- **Phase 8A.4（借鉴 OpenAI `openai-cua-sample-app` 架构升级）**：引入 `await_active` 飞行中 0.05 秒瞬时打断 LLM（停止/中途插话零等待）、单回合多动作批处理 / 受控持久化 Python 会话与局部放大镜 `crop_zoom`、异常退出自动释放卡键 (`release_stuck_modifiers`)、子进程环境变量密钥剥离，以及 `save_screenshot` 默认避开误截 DeskPilot 自身窗口。
 - **Phase 8B（自我体系）**：上线程序性经验库（`memory/skills/*.md` 反思复用）与全脱敏轨迹 / DPO 纠偏对录制器（`outputs/trajectories/`）。
 - **Phase 9（数据飞轮与多设备扩展）**：基于个人真实操作轨迹蒸馏微调本地开源 7B 视觉小模型（按需加载 + 一键释放显存），并复用 `DeviceDriver` 抽象向 Android ADB / 浏览器 CDP 扩展。
